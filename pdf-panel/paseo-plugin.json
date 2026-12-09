@@ -1,0 +1,6 @@
+{
+  "id": "pdf-panel",
+  "name": "PDF reader",
+  "description": "PDF preview that preserves reading position across rebuilds.",
+  "requirements": { "paseo": ">=0.15.4" }
+}

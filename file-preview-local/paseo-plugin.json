@@ -1,0 +1,15 @@
+{
+  "id": "file-preview-local",
+  "name": "File Preview Local",
+  "description": "Workspace previews with a continuous PDF reader, reading positions, outline, text and Android pinch zoom.",
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev", "--ignore-scripts", "--workspaces=false"
+    ]
+  ],
+  "requirements": {
+    "paseo": ">=0.16.2"
+  }
+}

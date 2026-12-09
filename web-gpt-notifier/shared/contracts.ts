@@ -1,5 +1,8 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { defaultWebsites, isConversation, parseWebsite } from "./sites.ts";
+
+const websitesSchema = z.array(z.string().max(2048).refine(value => parseWebsite(value) === value)).max(50);
 
 export const notificationSettings = defineSettings({
   id: "notifications", scope: "host", version: 1,
@@ -11,6 +14,7 @@ export const notificationSettings = defineSettings({
     }, "Use an HTTP(S) server URL without credentials, query, or fragment").default("https://ntfy.sh"),
     topic: z.string().max(256).regex(/^[A-Za-z0-9_-]*$/, "Use letters, numbers, underscores, and hyphens").default(""),
     token: z.string().max(4096).refine(value => !/[\r\n]/.test(value)).default(""),
+    websites: websitesSchema.default(defaultWebsites),
   }),
 });
 export type NotificationSettings = z.output<typeof notificationSettings.schema>;
@@ -20,10 +24,9 @@ export const completionEventSchema = z.object({
   url: z.string().max(2048).refine(value => {
     try {
       const url = new URL(value);
-      return url.origin === "https://chatgpt.com" && !url.username && !url.password && !url.search && !url.hash &&
-        /^\/(?:g\/[A-Za-z0-9_-]+\/)?c\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+      return !url.search && !url.hash && isConversation(value);
     } catch { return false; }
-  }, "Use a ChatGPT conversation URL"),
+  }, "Use a supported conversation URL"),
   title: z.string().max(200),
 });
 export type CompletionEvent = z.infer<typeof completionEventSchema>;
@@ -35,7 +38,7 @@ export const monitorHeartbeatSchema = z.object({
 });
 export type MonitorHeartbeat = z.infer<typeof monitorHeartbeatSchema>;
 const monitorStatusSchema = z.object({
-  configured: z.boolean(), enabled: z.boolean(), delivered: z.number(),
+  configured: z.boolean(), enabled: z.boolean(), delivered: z.number(), websites: websitesSchema.default(defaultWebsites),
   lastDeliveryAt: z.number().nullable(), lastError: z.string().nullable(),
   monitors: z.array(monitorHeartbeatSchema.extend({ lastSeenAt: z.number() })),
 });

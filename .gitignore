@@ -4,3 +4,7 @@ dist/
 __pycache__/
 *.pyc
 *.tgz
+.omx/
+test-results/
+pdf-panel/tests/*.pdf
+pdf-panel/tests/viewer.generated.html

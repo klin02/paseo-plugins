@@ -68,12 +68,12 @@ test('workspace indicators follow local task lifecycle and release registrations
   h.store.upsert(task('two', 'workspace-b', 'idle'));
   h.store.upsert(task('unknown-workspace', null, 'running'));
   assert.equal(h.headers.length, 2);
-  assert.equal(h.headers[0].button.label, 'GPT 1');
+  assert.equal(h.headers[0].button.label, 'Web 1');
   assert.equal(typeof h.headers[0].button.icon, 'function');
   h.headers[0].button.behavior.onPress();
   assert.equal(h.routes[0].params.workspaceId, 'workspace-a');
   h.store.upsert(task('one', 'workspace-a', 'completed'));
-  assert.equal(h.headers[0].button.label, 'GPT');
+  assert.equal(h.headers[0].button.label, 'Web');
   assert.equal(typeof h.headers[0].button.icon, 'function');
   const completedIcon = elements(jsx(h.headers[0].button.icon, { ...props(), size: 18, color: '#555' }))[0];
   assert.equal(completedIcon.props.icon, 'CircleCheck');
@@ -111,7 +111,7 @@ test('task screen renders titles, statuses, workspace filtering and focus action
   assert.ok(h.routes.every(route => route.params.focus === 'one'));
   let popover: any;
   const row = h.sidebars[0].Component({ ...props(), currentScreen: null, openPopover: (value: any) => { popover = value; } });
-  assert.equal(row.props.label, 'Web GPT');
+  assert.equal(row.props.label, 'Web Notifier');
   row.props.onPress();
   let closed = false;
   const tree = popover({ ...props(true, true), close: () => { closed = true; }, openScreen: () => {} });
@@ -158,7 +158,7 @@ test('missing original workspace or navigation reports failure without creating 
 });
 
 
-test('completed tasks show green checks in rows, sidebar and header until the next turn', () => {
+test('unread completions show green checks in task rows and headers and a green dot in the sidebar', () => {
   const h = harness();
   h.store.upsert(task('done', 'workspace-a', 'completed'));
   for (const compact of [false, true]) for (const dark of [false, true]) {
@@ -170,24 +170,29 @@ test('completed tasks show green checks in rows, sidebar and header until the ne
     const label = nodes.find(node => node.type === 'Text' && text(node) === '已完成未读');
     assert.equal(label?.props.style.color, surface.theme.colors.statusSuccess);
     const row = h.sidebars[0].Component(surface);
-    const sidebarCheck = elements(row.props.trailing).find(node => node.type === 'Icon');
-    assert.equal(sidebarCheck?.props.icon, 'CircleCheck');
-    assert.equal(sidebarCheck?.props.color, surface.theme.colors.statusSuccess);
-    assert.match(text(row.props.trailing), /1/);
+    assert.equal(row.props.icon, 'Globe');
+    const completion = elements(row.props.trailing).find(node => node.props.accessibilityLabel === '1 个已完成未读');
+    assert.equal(text(completion), '1');
+    const dot = elements(completion).find(node => node.props.style?.backgroundColor === surface.theme.colors.statusSuccess);
+    assert.equal(dot?.props.style.borderRadius, dot?.props.style.width / 2);
     assert.match(h.headers[0].button.title, /1 个已完成未读/);
     const header = elements(jsx(h.headers[0].button.icon, { ...surface, size: 16, color: '#555' }))[0];
     assert.equal(header.props.color, surface.theme.colors.statusSuccess);
   }
   h.store.upsert(task('active', 'workspace-a', 'running'));
   let row = h.sidebars[0].Component(props());
-  assert.equal(elements(row.props.trailing).filter(node => node.type === 'Icon').length, 0, 'running work takes priority');
-  assert.equal(h.headers[0].button.label, 'GPT 1');
+  assert.equal(row.props.icon, 'Globe');
+  const indicators = elements(row.props.trailing);
+  assert.ok(indicators.some(node => node.type === 'ActivityIndicator' && node.props.color === props().theme.colors.accent));
+  assert.ok(indicators.some(node => node.props.accessibilityLabel === '1 个进行中'));
+  assert.ok(indicators.some(node => node.props.accessibilityLabel === '1 个已完成未读'));
+  assert.equal(h.headers[0].button.label, 'Web 1');
   assert.equal(elements(jsx(h.headers[0].button.icon, { color: '#08f', size: 16 }))[0].type, 'ActivityIndicator');
   h.store.retain(new Set(['done']));
   for (const state of ['running', 'stopped', 'error', 'idle', 'unavailable'] as const) {
     h.store.upsert(task('done', 'workspace-a', state));
     row = h.sidebars[0].Component(props());
-    assert.equal(elements(row.props.trailing).filter(node => node.type === 'Icon').length, 0, `${state} is not a completed result`);
+    assert.equal(elements(row.props.trailing).some(node => node.props.accessibilityLabel === '1 个已完成未读'), false);
     if (state !== 'running') assert.equal(h.headers[0].button.icon, 'Globe');
   }
   h.cleanup();
@@ -208,7 +213,8 @@ test('opening the task list keeps replies unread until their original browser op
   assert.match(text(nodes), /已读/);
   assert.equal(nodes.find(node => node.type === 'Icon')?.props.color, props().theme.colors.foregroundMuted);
   assert.equal(h.headers[0].button.icon, 'Globe');
-  assert.equal(elements(h.sidebars[0].Component(props()).props.trailing).some(node => node.type === 'Icon'), false);
+  assert.equal(elements(h.sidebars[0].Component(props()).props.trailing)
+    .some(node => node.props.accessibilityLabel === '1 个已完成未读'), false);
   h.cleanup();
 });
 

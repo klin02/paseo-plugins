@@ -3,18 +3,24 @@ import { ScrollView, Text, View } from 'react-native';
 import { useRpc, useSettings, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { SettingsAction, SettingsInput, SettingsSection, SettingsSwitch } from '@getpaseo/plugin/client/ui';
 import { getStatus, notificationSettings, testNotification, type MonitorStatus } from '../shared/contracts.ts';
+import { defaultWebsites, parseWebsite } from '../shared/sites.ts';
 
 export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(notificationSettings);
   const readStatus = useRpc(getStatus);
   const test = useRpc(testNotification);
   const [status, setStatus] = useState<MonitorStatus | null>(null);
-  const [draft, setDraft] = useState({ enabled: true, serverUrl: 'https://ntfy.sh', topic: '', token: '' });
+  const [draft, setDraft] = useState({ enabled: true, serverUrl: 'https://ntfy.sh', topic: '', token: '', websites: defaultWebsites });
+  const [websiteInput, setWebsiteInput] = useState(defaultWebsites.join(', '));
   const [loadedRevision, setLoadedRevision] = useState('');
   const [message, setMessage] = useState('');
   const [testing, setTesting] = useState(false);
   useEffect(() => {
-    if (settings.status === 'ready') { setDraft(settings.values); setLoadedRevision(settings.revision); }
+    if (settings.status === 'ready') {
+      setDraft(settings.values);
+      setWebsiteInput(settings.values.websites.join(', '));
+      setLoadedRevision(settings.revision);
+    }
   }, [settings.status === 'ready' ? settings.revision : null]);
   useEffect(() => {
     let disposed = false;
@@ -28,7 +34,13 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }
   const save = async () => {
     if (settings.status !== 'ready') return;
-    setMessage(await settings.save(draft, settings.revision) ? '设置已保存到当前主机。' : '保存失败，请检查设置。');
+    const websites = [...new Set(websiteInput.split(/[,，\s]+/).filter(Boolean).map(parseWebsite))];
+    if (websites.includes(null) || websites.length > 50) {
+      setMessage('请输入 ChatGPT 或 Gemini 的站点地址或会话链接，最多 50 个。');
+      return;
+    }
+    setMessage(await settings.save({ ...draft, websites: websites.filter(value => value !== null) }, settings.revision)
+      ? '设置已保存到当前主机。' : '保存失败，请检查设置。');
   };
   const sendTest = async () => {
     setTesting(true);
@@ -42,9 +54,12 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const textStyle = { color: theme.colors.foregroundMuted, fontSize: 13 };
   return (
     <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 16 : 24, gap: 16 }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: 16 }}>在 Paseo 桌面端打开 ChatGPT，插件会显示侧栏会话状态和工作区页眉指示，并在任务开始／完成时发送本机系统通知。ntfy 可选，仅发送完成提醒、会话标题和链接。</Text>
       <SettingsSection title="监控与 ntfy 通知">
         <SettingsSwitch label="启用监控" value={draft.enabled} onValueChange={enabled => setDraft(value => ({ ...value, enabled }))} />
+        <SettingsInput key={'websites-' + settings.revision} label="监控网址"
+          initialValue={websiteInput} placeholder="chatgpt.com, gemini.google.com"
+          hint="用逗号分隔。站点地址匹配该站所有会话，也可填单个会话链接。"
+          onChangeText={setWebsiteInput} />
         <SettingsInput key={'server-' + (settings.status === 'ready' ? settings.revision : '')} label="服务器" initialValue={draft.serverUrl} onChangeText={serverUrl => setDraft(value => ({ ...value, serverUrl }))} />
         <SettingsInput key={'topic-' + (settings.status === 'ready' ? settings.revision : '')} label="Topic" hint="仅保存在当前主机设置中。" initialValue={draft.topic} secureTextEntry onChangeText={topic => setDraft(value => ({ ...value, topic }))} />
         <SettingsInput key={'token-' + (settings.status === 'ready' ? settings.revision : '')} label="访问令牌（可选）" initialValue={draft.token} secureTextEntry onChangeText={token => setDraft(value => ({ ...value, token }))} />
@@ -54,7 +69,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="监控状态">
         <View style={{ gap: 8, padding: 12 }}>
           <Text style={textStyle}>{status?.configured ? '通知目标已配置' : 'ntfy 未配置；本机系统通知和任务状态仍可使用'}</Text>
-          <Text style={textStyle}>{active.length ? `桌面监控在线，检测到 ${browserCount} 个 ChatGPT 标签页` : '等待 Paseo 桌面端连接'}</Text>
+          <Text style={textStyle}>{active.length ? `桌面监控在线，检测到 ${browserCount} 个匹配的标签页` : '等待 Paseo 桌面端连接'}</Text>
           <Text style={textStyle}>{active.some(value => value.sample && Date.now() - value.sample.at < 30000) ? '网页检测正常更新' : '等待网页检测结果'}</Text>
           <Text style={textStyle}>已投递：{status?.delivered ?? 0}</Text>
           {status?.lastError ? <Text style={textStyle}>{status.lastError}</Text> : null}

@@ -1,0 +1,5 @@
+node_modules/
+tests/*.pdf
+tests/*.png
+tests/*.json
+tests/viewer.generated.html

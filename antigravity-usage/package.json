@@ -1,0 +1,24 @@
+{
+  "name": "@klin02/paseo-antigravity-usage",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "README.md",
+    "index.server.ts",
+    "server/"
+  ],
+  "scripts": {
+    "typecheck": "npm run assets && tsc --noEmit",
+    "test": "npm run assets && python3 -m unittest discover -s tests -p 'test_*.py' -v && node --experimental-strip-types --test tests/*.test.ts",
+    "assets": "node scripts/build-assets.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.14.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

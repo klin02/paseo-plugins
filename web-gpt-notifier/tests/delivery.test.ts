@@ -23,7 +23,7 @@ async function fixture(handler: (attempt: number) => number | undefined) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Test server address unavailable");
-  const settings: NotificationSettings = { enabled: true, serverUrl: `http://127.0.0.1:${address.port}`, topic: "test-topic", token: "test-token" };
+  const settings: NotificationSettings = { enabled: true, serverUrl: `http://127.0.0.1:${address.port}`, topic: "test-topic", token: "test-token", websites: ["https://chatgpt.com", "https://gemini.google.com"] };
   const create = () => new Delivery(async () => settings, { directory, retryDelayMs: 1, timeoutMs: 1000 });
   const delivery = create();
   return { directory, settings, requests, create, delivery, async close() {
@@ -40,7 +40,7 @@ test("publishes only notification metadata and deduplicates concurrent calls and
     assert.deepEqual(await Promise.all([f.delivery.notify(event), f.delivery.notify(event)]), [{ status: "sent" }, { status: "duplicate" }]);
     assert.equal(f.requests.length, 1);
     assert.deepEqual(f.requests[0], { authorization: "Bearer test-token", body: { topic: "test-topic", title: "ChatGPT 回复完成 · Example conversation",
-      message: "网页版 GPT 已完成本次回复。", click: event.url, tags: ["speech_balloon"] } });
+      message: "ChatGPT 已完成本次回复。", click: event.url, tags: ["speech_balloon"] } });
     const persisted = JSON.parse(await readFile(join(f.directory, "delivered.json"), "utf8"));
     assert.deepEqual(persisted.ids, [event.id]);
     assert.equal(JSON.stringify(persisted).includes("test-topic"), false);

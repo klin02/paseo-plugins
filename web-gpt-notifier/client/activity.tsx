@@ -46,20 +46,20 @@ export function registerActivityUi(
     return (
       <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
         contentContainerStyle={{ padding: layout.compact ? 16 : 24, gap: 12 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 18 }}>Web GPT{running ? ` · ${running} 个进行中` : ''}</Text>
+        <Text style={{ color: theme.colors.foreground, fontSize: 18 }}>Web Notifier{running ? ` · ${running} 个进行中` : ''}</Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-          {!snapshot.supported ? '请在 Paseo 桌面端打开 ChatGPT。' : !snapshot.enabled ? '监控已暂停，可在插件设置中启用。' : '当前电脑的 ChatGPT 标签页。点击会话可返回原网页。'}
+          {!snapshot.supported ? '请在 Paseo 桌面端打开受监控的网页。' : !snapshot.enabled ? '监控已暂停，可在插件设置中启用。' : '当前电脑的 受监控的标签页。点击会话可返回原网页。'}
         </Text>
-        {!tasks.length ? <Text style={{ color: theme.colors.foregroundMuted }}>暂无 ChatGPT 标签页。</Text> : null}
+        {!tasks.length ? <Text style={{ color: theme.colors.foregroundMuted }}>暂无 受监控的标签页。</Text> : null}
         {tasks.map(task => (
           <Pressable key={task.browserId} accessibilityRole="button"
-            accessibilityLabel={`${task.title || 'ChatGPT'}，${taskLabel(task)}`}
+            accessibilityLabel={`${task.title || '网页会话'}，${taskLabel(task)}`}
             onPress={() => openTask(task)}
             style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12 }}>
             {task.state === 'running' ? <RunningIcon color={theme.colors.accent} size={18} />
               : <Icon icon={icons[task.state]} color={task.state === 'completed' && task.unread ? theme.colors.statusSuccess : theme.colors.foregroundMuted} size={18} />}
             <View style={{ flex: 1, gap: 4 }}>
-              <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 14 }}>{task.title || 'ChatGPT'}</Text>
+              <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 14 }}>{task.title || '网页会话'}</Text>
               <Text style={{ color: task.state === 'completed' && task.unread ? theme.colors.statusSuccess : theme.colors.foregroundMuted, fontSize: 12 }}>{taskLabel(task)}</Text>
             </View>
           </Pressable>
@@ -108,18 +108,28 @@ export function registerActivityUi(
     const snapshot = useTasks();
     const running = snapshot.tasks.filter(task => task.state === 'running').length;
     const unread = snapshot.tasks.filter(task => task.state === 'completed' && task.unread).length;
-    return <SidebarRow icon={running ? RunningIcon : 'Globe'} label="Web GPT"
+    const { accent, foregroundMuted, statusSuccess } = props.theme.colors;
+    const indicatorStyle = { flexDirection: 'row', alignItems: 'center', gap: 4 } as const;
+    return <SidebarRow icon="Globe" label="Web Notifier"
       active={props.currentScreen?.screenId === 'activity'}
       onPress={() => props.openPopover(TasksPopover)}
-      trailing={!running && unread ? <View accessibilityLabel={`${unread} 个已完成未读`}
-        style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-        <Icon icon={icons.completed} size={14} color={props.theme.colors.statusSuccess} />
-        <Text style={{ color: props.theme.colors.statusSuccess, fontSize: 12 }}>{unread}</Text>
-      </View> : <Text accessibilityLabel={`${running} 个进行中`} style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>{running || snapshot.tasks.length || ''}</Text>} />;
+      trailing={running || unread ? <View style={{ ...indicatorStyle, gap: 8 }}>
+        {running > 0 && <View accessible accessibilityLabel={`${running} 个进行中`} style={indicatorStyle}>
+          <View style={{ width: 14, height: 14, alignItems: 'center', justifyContent: 'center' }}>
+            <ActivityIndicator size="small" color={accent} style={{ transform: [{ scale: 0.7 }] }} />
+          </View>
+          <Text style={{ color: foregroundMuted, fontSize: 12 }}>{running}</Text>
+        </View>}
+        {unread > 0 && <View accessible accessibilityLabel={`${unread} 个已完成未读`} style={indicatorStyle}>
+          <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: statusSuccess }} />
+          <Text style={{ color: foregroundMuted, fontSize: 12 }}>{unread}</Text>
+        </View>}
+      </View> : <Text accessibilityLabel={`${snapshot.tasks.length} 个标签页`}
+        style={{ color: foregroundMuted, fontSize: 12 }}>{snapshot.tasks.length || ''}</Text>} />;
   }
 
-  const removeScreen = client.addScreen({ id: 'activity', title: 'Web GPT', Component: TasksScreen });
-  const removeSidebar = client.addSidebarHeaderItem({ id: 'activity', title: 'Web GPT', Component: SidebarItem });
+  const removeScreen = client.addScreen({ id: 'activity', title: 'Web Notifier', Component: TasksScreen });
+  const removeSidebar = client.addSidebarHeaderItem({ id: 'activity', title: 'Web Notifier', Component: SidebarItem });
   const headers = new Map<string, { registration: PluginButtonRegistration; signature: string }>();
   const syncHeaders = () => {
     const snapshot = store.getSnapshot();
@@ -135,8 +145,8 @@ export function registerActivityUi(
       const old = headers.get(workspaceId);
       if (old?.signature === signature) continue;
       const button = {
-        title: snapshot.enabled ? `Web GPT · ${running} 个进行中，${unread} 个已完成未读，${tasks.length} 个标签页` : 'Web GPT · 监控已暂停',
-        label: running ? `GPT ${running}` : 'GPT',
+        title: snapshot.enabled ? `Web Notifier · ${running} 个进行中，${unread} 个已完成未读，${tasks.length} 个标签页` : 'Web Notifier · 监控已暂停',
+        label: running ? `Web ${running}` : 'Web',
         icon: running ? RunningIcon : unread ? CompletedIcon : 'Globe',
         behavior: { kind: 'action' as const, onPress: () => client.openScreen({ screenId: 'activity', params: { workspaceId } }) },
       };

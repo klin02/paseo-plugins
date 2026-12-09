@@ -1,0 +1,8 @@
+{
+  "id": "paseo-overleaf",
+  "name": "Overleaf",
+  "description": "Manage Overleaf accounts and project-directory mappings; manually Push and review local overwrites.",
+  "requirements": {
+    "paseo": ">=0.15.4"
+  }
+}

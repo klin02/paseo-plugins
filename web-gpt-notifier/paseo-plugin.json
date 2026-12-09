@@ -1,8 +1,8 @@
 {
   "id": "web-gpt-notifier",
-  "name": "Web GPT Notifier",
-  "description": "显示网页版 ChatGPT 任务状态、运行指示和桌面通知，并可发送 ntfy 完成提醒。",
+  "name": "Web Notifier",
+  "description": "监控 Paseo Desktop 内 ChatGPT 和 Gemini 网页会话，并在回复完成时发送通知。",
   "requirements": {
-    "paseo": ">=0.14.0 <0.16.0"
+    "paseo": ">=0.14.0 <0.21.0"
   }
 }

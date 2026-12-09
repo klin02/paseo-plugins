@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CompletionEvent, MonitorHeartbeat, MonitorStatus, NotificationSettings } from "../shared/contracts.ts";
+import { matchesWebsite, website } from "../shared/sites.ts";
 
 interface DeliveryState { ids: string[]; delivered: number; lastDeliveryAt: number | null }
 interface Options { directory?: string; retryDelayMs?: number; timeoutMs?: number }
@@ -76,6 +77,7 @@ export class Delivery {
   }
 
   private async publish(settings: NotificationSettings, event?: CompletionEvent) {
+    const site = event ? website(event.url)?.name : null;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.controller.signal.aborted) throw new Error("Notification service stopped");
       let retry = false;
@@ -87,8 +89,8 @@ export class Delivery {
         const response = await fetch(settings.serverUrl.replace(/\/+$/, "") + "/", {
           method: "POST", redirect: "error",
           headers: { "Content-Type": "application/json", ...(settings.token ? { Authorization: `Bearer ${settings.token}` } : {}) },
-          body: JSON.stringify({ topic: settings.topic, title: event ? `ChatGPT 回复完成 · ${event.title}` : "Web GPT Notifier 测试",
-            message: event ? "网页版 GPT 已完成本次回复。" : "通知通道已连接。", ...(event ? { click: event.url } : {}), tags: ["speech_balloon"] }),
+          body: JSON.stringify({ topic: settings.topic, title: event ? `${site} 回复完成 · ${event.title}` : "Web Notifier 测试",
+            message: event ? `${site} 已完成本次回复。` : "通知通道已连接。", ...(event ? { click: event.url } : {}), tags: ["speech_balloon"] }),
           signal: requestController.signal,
         });
         await response.body?.cancel();
@@ -109,7 +111,7 @@ export class Delivery {
   notify(event: CompletionEvent) {
     return this.serialize(async () => {
       const settings = await this.readSettings();
-      if (!settings.enabled || !settings.topic) return { status: "disabled" as const };
+      if (!settings.enabled || !settings.topic || !matchesWebsite(event.url, settings.websites)) return { status: "disabled" as const };
       await this.load();
       if (this.dirty) await this.save();
       if (this.state.ids.includes(event.id)) return { status: "duplicate" as const };
@@ -142,7 +144,7 @@ export class Delivery {
       if (this.controller.signal.aborted) throw new Error("Notification service stopped");
       await this.load();
       const settings = await this.readSettings();
-      return { configured: Boolean(settings.topic), enabled: settings.enabled, delivered: this.state.delivered,
+      return { configured: Boolean(settings.topic), enabled: settings.enabled, delivered: this.state.delivered, websites: settings.websites,
         lastDeliveryAt: this.state.lastDeliveryAt, lastError: this.lastError,
         monitors: [...this.monitors.values()].filter(monitor => Date.now() - monitor.lastSeenAt < 90000) };
     } catch (error) { throw this.recordError(error); }

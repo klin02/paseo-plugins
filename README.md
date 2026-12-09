@@ -1,30 +1,36 @@
 # Paseo plugins
 
-Personal Paseo plugins, organized as one package directory per plugin. Each plugin contains its own `paseo-plugin.json`, runtime entries, `OVERVIEW.md`, source and tests.
+Each directory contains a Paseo plugin, its installation requirements, and its source. Install a plugin on the daemon that should run it.
 
 | Plugin | Purpose | Git install source |
 | --- | --- | --- |
-| [Web GPT Notifier](./web-gpt-notifier) | ChatGPT reply completion notices through ntfy | `github:klin02/paseo-plugins:web-gpt-notifier` |
-| [File Bridge](./file-bridge) | Windows ↔ SSH server files, one active desktop worker | `github:klin02/paseo-plugins:file-bridge` |
+| [Web Notifier](./web-gpt-notifier) | ChatGPT and Gemini reply completion notices | `github:klin02/paseo-plugins:web-gpt-notifier` |
+| [File Bridge](./file-bridge) | Windows ↔ SSH file transfer | `github:klin02/paseo-plugins:file-bridge` |
+| [Overleaf](./overleaf) | Browse and sync Overleaf projects | `github:klin02/paseo-plugins:overleaf` |
+| [File Preview Local](./file-preview-local) | Preview workspace files and PDFs | `github:klin02/paseo-plugins:file-preview-local` |
+| [PDF reader](./pdf-panel) | Preserve reading position when a PDF changes | `github:klin02/paseo-plugins:pdf-panel` |
+| [Android PDF and Markdown preview](./android-pdf-md-preview) | Native document preview for Paseo 0.15.x | `github:klin02/paseo-plugins:android-pdf-md-preview` |
+| [Antigravity accounts](./agy-auth) | Manage saved Antigravity CLI accounts | `github:klin02/paseo-plugins:agy-auth` |
+| [Antigravity usage](./antigravity-usage) | Report Antigravity quota | `github:klin02/paseo-plugins:antigravity-usage` |
+| [Copilot quota](./copilot-usage) | Report GitHub Copilot quota | `github:klin02/paseo-plugins:copilot-usage` |
+| [KXYAI Usage](./kxyai-usage) | Report KXYAI quota and telemetry | `github:klin02/paseo-plugins:kxyai-usage` |
 
 ## Install
 
-In **Settings → Plugins** on the intended daemon, add the Git source shown above. Install File Bridge on both the Windows local daemon and its Linux coordinator. The plugin backend runs on that daemon's machine.
-
-CLI equivalent:
+In **Settings → Plugins**, add the Git source from the table. The CLI accepts the same source.
 
 ```sh
-paseo plugin install github:klin02/paseo-plugins:file-bridge
+paseo plugin install github:klin02/paseo-plugins:web-gpt-notifier
 ```
 
-Use `paseo plugin update file-bridge` to fetch later versions. Local checkout installation also works: `paseo plugin install /absolute/path/to/paseo-plugins/file-bridge`. No npm install or build step is needed for Git installation; helper assets are checked in and the daemon compiles the plugin entries.
+Check the plugin's manifest and documentation for its supported Paseo versions and external tools. File Bridge runs on both the Windows daemon and the Linux coordinator. Use `paseo plugin update <id>` for a later Git revision.
 
 ## Develop
 
 ```sh
-npm install
+npm install --ignore-scripts
 npm run typecheck
 npm test
 ```
 
-The repository uses npm workspaces without a build framework. See each plugin's README for platform requirements and verification boundaries.
+See each plugin's documentation for browser, mobile, and external-service checks.

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { snapshotScript } from '../client/web.ts';
+import { geminiSnapshotScript, snapshotScript } from '../client/web.ts';
+import { completionEventSchema, notificationSettings } from '../shared/contracts.ts';
 import type { PageSnapshot } from '../client/tracker.ts';
 
 class Element {
@@ -115,4 +116,28 @@ test('guest focus is reported only while the page is visible and focused', async
   assert.equal((await f.read()).focused, false);
   vm.runInContext("document.visibilityState = 'visible'; document.hasFocus = () => false", f.context);
   assert.equal((await f.read()).focused, false);
+});
+
+test('Gemini snapshot runs on its own origin and produces a valid notification link', async () => {
+  const f = fixture();
+  assert.equal(await vm.runInContext(geminiSnapshotScript, f.context), null);
+  vm.runInContext(`
+    location.origin = 'https://gemini.google.com';
+    location.pathname = '/app/example';
+    const user = { tagName: 'USER-QUERY', textContent: 'private prompt', getAttribute: () => null };
+    const answer = { tagName: 'MODEL-RESPONSE', getAttribute: () => null,
+      querySelector: () => ({ textContent: 'private reply' }) };
+    document.querySelectorAll = selector => selector === 'user-query, model-response' ? [user, answer] : [];
+  `, f.context);
+  const page = await vm.runInContext(geminiSnapshotScript, f.context) as PageSnapshot;
+  assert.equal(page.url, 'https://gemini.google.com/app/example');
+  assert.match(page.answerHash, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(page), /private prompt|private reply/);
+  assert.ok(completionEventSchema.safeParse({ id: page.completionId, url: page.url, title: page.title }).success);
+});
+
+test('existing notification settings keep their values when gaining default websites', () => {
+  const previous = { enabled: false, topic: 'existing-topic', token: 'example', serverUrl: 'https://ntfy.sh' };
+  const settings = notificationSettings.schema.parse(previous);
+  assert.deepEqual(settings, { ...previous, websites: ['https://chatgpt.com', 'https://gemini.google.com'] });
 });

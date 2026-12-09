@@ -7,10 +7,10 @@ import { registerActivityUi } from './client/activity.tsx';
 
 export default function contribute(client: PluginClientContext) {
   const removeSettings = client.addSettingsScreen({
-    id: 'notifications', title: 'Web GPT Notifier', icon: 'BellRing', Component: SettingsScreen,
+    id: 'notifications', title: 'Web Notifier', icon: 'BellRing', Component: SettingsScreen,
   });
   const removeCommand = client.addCommandCenterItem({
-    id: 'settings', title: 'Web GPT Notifier 设置', icon: 'BellRing', context: 'global',
+    id: 'settings', title: 'Web Notifier 设置', icon: 'BellRing', context: 'global',
     onSelect: () => client.openSettings('notifications'),
   });
   const navigation = new AbortController();

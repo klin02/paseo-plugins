@@ -1,0 +1,37 @@
+Antigravity CLI 1.5.3
+account@example.invalid (Google AI Pro)
+? for shortcuts
+└ Models & Quota
+
+  Account: account@example.invalid
+
+GEMINI MODELS
+  Models within this group: Gemini Flash, Gemini Pro
+
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 99.67%
+    Refreshes in 167h 52m
+
+  Five Hour Limit Remaining
+    [█████████████████████████████████████████████████░] 98.97%
+    Refreshes in 4h 52m
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus, Claude Sonnet, GPT-OSS
+
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+GEMINI 4 ARGON
+  For paid Pro plans, Argon quota is separate.
+
+  Gemini 4 Argon Weekly Limit
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close

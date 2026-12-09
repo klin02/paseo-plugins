@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isChatGptUrl, ReplyTracker, type PageSnapshot } from '../client/tracker.ts';
+import { ReplyTracker, type PageSnapshot } from '../client/tracker.ts';
+import { completionEventSchema } from '../shared/contracts.ts';
+import { matchesWebsite, parseWebsite } from '../shared/sites.ts';
 
 const page = (update: Partial<PageSnapshot> = {}): PageSnapshot => ({
   documentId: 'doc-1', url: 'https://chatgpt.com/c/conversation-1', title: 'Example',
@@ -14,9 +16,43 @@ const trackerWithBaseline = () => {
 };
 
 test('only exact HTTPS ChatGPT origin is accepted', () => {
-  assert.ok(isChatGptUrl('https://chatgpt.com/c/abc'));
-  for (const value of ['http://chatgpt.com', 'https://chatgpt.com.evil.test', 'https://chatgpt.com@evil.test', 'invalid']) assert.equal(isChatGptUrl(value), false);
+  assert.ok(matchesWebsite('https://chatgpt.com/c/abc', ['https://chatgpt.com']));
+  for (const value of ['http://chatgpt.com', 'https://chatgpt.com.evil.test', 'https://chatgpt.com@evil.test', 'invalid']) assert.equal(parseWebsite(value), null);
 });
+test('Gemini rules match the site or just the configured conversation', () => {
+  const gemini = 'https://gemini.google.com';
+  assert.equal(parseWebsite('gemini.google.com/app/'), gemini);
+  assert.equal(parseWebsite(gemini + '/app/example/?hl=en#anchor'), gemini + '/app/example');
+  assert.ok(matchesWebsite(gemini + '/app/other', [gemini]));
+  assert.ok(matchesWebsite(gemini + '/app/example?hl=zh', [gemini + '/app/example']));
+  assert.equal(matchesWebsite(gemini + '/app/other', [gemini + '/app/example']), false);
+  assert.equal(matchesWebsite(gemini + '/share/example', [gemini]), false);
+});
+test('Gemini account-prefixed paths retain the account in exact conversation matches', () => {
+  const gemini = 'https://gemini.google.com';
+  const url = gemini + '/u/1/app/example';
+  assert.equal(parseWebsite(gemini + '/u/1/app/'), gemini);
+  assert.equal(parseWebsite(url + '/?hl=en#anchor'), url);
+  assert.ok(matchesWebsite(gemini + '/u/1/app', [gemini]));
+  assert.ok(matchesWebsite(url, [gemini]));
+  assert.ok(matchesWebsite(url, [url]));
+  assert.equal(matchesWebsite(gemini + '/u/2/app/example', [url]), false);
+  for (const suffix of ['/u/foo/app/example', '/u/1/share/example', '/u/1/app/example/extra']) {
+    assert.equal(matchesWebsite(gemini + suffix, [gemini]), false);
+  }
+});
+for (const home of ['/app', '/u/1/app']) {
+  test(`Gemini first-turn navigation from ${home} remains armed`, () => {
+    const tracker = new ReplyTracker();
+    const url = 'https://gemini.google.com' + home;
+    tracker.observe(page({ url, promptKey: '', answerKey: '', answerHash: '' }), 0);
+    tracker.observe(page({ url, generating: true, answerKey: '', answerHash: '', submissions: 1 }), 1000);
+    const done = page({ url: url + '/example', submissions: 1 });
+    assert.equal(tracker.observe(done, 2000), null);
+    const event = completionEventSchema.parse(tracker.observe(done, 4000));
+    assert.equal(event.url, done.url);
+  });
+}
 test('existing completed history never notifies', () => {
   const tracker = trackerWithBaseline();
   assert.equal(tracker.observe(page(), 5000), null);

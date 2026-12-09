@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="220" viewBox="0 0 720 220">
+  <style>.box{fill:#e8f0ff;stroke:#3475d1;stroke-width:2}.label{font:20px sans-serif;fill:#17243b}</style>
+  <defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#3475d1"/></marker></defs>
+  <rect width="720" height="220" fill="white"/>
+  <rect class="box" x="25" y="65" width="175" height="90" rx="12"/><text class="label" x="53" y="117">PDF / SVG</text>
+  <path d="M205 110 H260" stroke="#3475d1" stroke-width="3" marker-end="url(#arrow)"/>
+  <rect class="box" x="275" y="65" width="175" height="90" rx="12"/><text class="label" x="307" y="117">Daemon PNG</text>
+  <path d="M455 110 H510" stroke="#3475d1" stroke-width="3" marker-end="url(#arrow)"/>
+  <rect class="box" x="525" y="65" width="170" height="90" rx="12"/><text class="label" x="565" y="117">Android</text>
+</svg>

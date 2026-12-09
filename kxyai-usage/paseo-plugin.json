@@ -1,0 +1,6 @@
+{
+  "id": "kxyai-usage",
+  "name": "KXYAI Usage",
+  "description": "Show KXYAI subscription quotas in Paseo Usage.",
+  "requirements": { "paseo": ">=0.16.2" }
+}

@@ -1,5 +1,6 @@
 import type { TaskState } from './tasks.ts';
 import type { CompletionEvent } from '../shared/contracts.ts';
+import { isChatHome, isConversation, website } from '../shared/sites.ts';
 
 export interface PageSnapshot {
   documentId: string;
@@ -14,15 +15,6 @@ export interface PageSnapshot {
   cancellations: number;
   submissions: number;
   error: boolean;
-}
-
-export function isChatGptUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.origin === 'https://chatgpt.com';
-  } catch {
-    return false;
-  }
 }
 
 export class ReplyTracker {
@@ -42,11 +34,13 @@ export class ReplyTracker {
   private submissionPending = false;
 
   observe(page: PageSnapshot, now: number): CompletionEvent | null {
-    if (!isChatGptUrl(page.url)) return null;
+    const site = website(page.url);
+    if (!site) return null;
     const old = this.previous;
-    const navigation = old && new URL(old.url).pathname !== new URL(page.url).pathname;
+    const navigation = old && old.url !== page.url;
     const continuedNewChat = old && old.documentId === page.documentId
-      && new URL(old.url).pathname === '/' && new URL(page.url).pathname.startsWith('/c/')
+      && website(old.url)?.name === site.name && isChatHome(old.url)
+      && isConversation(page.url)
       && ((this.armed && old.promptKey === page.promptKey)
         || this.submissionPending || page.submissions > old.submissions);
     if (old && page.submissions > old.submissions) this.submissionPending = true;
@@ -77,7 +71,7 @@ export class ReplyTracker {
     }
     this.previous = page;
     if (!this.armed || page.error || page.generating || !page.promptKey
-      || this.cancelledPrompt === page.promptKey || !page.answerKey || !page.answerHash) {
+      || this.cancelledPrompt === page.promptKey || !page.answerKey || !page.answerHash || !isConversation(page.url)) {
       this.stableHash = '';
       return null;
     }

@@ -3,11 +3,19 @@
   "private": true,
   "version": "0.0.0",
   "workspaces": [
+    "agy-auth",
+    "android-pdf-md-preview",
+    "antigravity-usage",
+    "copilot-usage",
     "file-bridge",
+    "file-preview-local",
+    "kxyai-usage",
+    "overleaf",
+    "pdf-panel",
     "web-gpt-notifier"
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",
-    "test": "npm test --workspaces"
+    "test": "npm test --workspaces --if-present"
   }
 }

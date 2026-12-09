@@ -1,0 +1,6 @@
+{
+  "id": "antigravity-usage",
+  "name": "Antigravity usage",
+  "description": "Show Antigravity account quotas in Paseo's Usage panel.",
+  "requirements": { "paseo": ">=0.14.0" }
+}

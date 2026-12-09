@@ -1,0 +1,8 @@
+{
+  "id": "android-pdf-md-preview",
+  "name": "Android-PDF-MD-preview",
+  "description": "Android PDF pages and SVG-aware Markdown previews.",
+  "requirements": {
+    "paseo": ">=0.15.4 <0.16.0"
+  }
+}
