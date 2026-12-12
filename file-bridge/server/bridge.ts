@@ -85,7 +85,7 @@ export class Bridge {
 
   async start() {
     await this.ready;
-    if (process.platform !== "win32") throw new Error("启动本机助手需要选择 Windows daemon；node030 页面用于查看和提交任务。");
+    if (process.platform !== "win32") throw new Error("启动本机助手需要选择 Windows daemon；Linux 页面用于查看和提交任务。");
     if (this.changing) throw new Error("控制权正在切换，请等待。");
     if (this.child) return;
     this.changing = true;

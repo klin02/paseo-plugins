@@ -83,7 +83,7 @@ export function BridgeScreen({ theme, layout }: PluginScreenProps) {
   const owner = status?.coordinator;
   return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: layout.compact ? 12 : 24, gap: 16, maxWidth: 960 }}>
     <Text style={{ ...foreground, fontSize: 22, fontWeight: "bold" }}>File Bridge 文件桥接</Text>
-    <Text style={muted}>顶部主机选择器决定后台运行位置。选择 Windows 启动助手；选择 node030 可查看控制权、提交文件任务。</Text>
+    <Text style={muted}>请先在 Windows 本机的设置 → 插件中安装并启用 File Bridge。两端都已连接并启用后，在顶部选择 Windows 启动助手。</Text>
     <View style={box}>
       <Text style={foreground}>本机：{status ? `${status.deviceName} (${status.platform})` : "读取中…"}</Text>
       <Text style={muted} selectable>设备 ID：{status?.deviceId || "…"}</Text>
@@ -107,7 +107,7 @@ export function BridgeScreen({ theme, layout }: PluginScreenProps) {
         {field("Windows 暂存父目录（例如 D:\\PaseoFiles；留空使用 Temp）", stagingDirectory, setStagingDirectory)}
         {field("本地浏览器 daemon MCP URL", browserMcpUrl, setBrowserMcpUrl)}
         {field("Windows 本地浏览器 agent ID", browserAgentId, setBrowserAgentId)}
-        {button(`允许 node030 浏览器任务：${browserEnabled ? "开" : "关"}`, () => setBrowserEnabled(!browserEnabled))}
+        {button(`允许远程浏览器任务：${browserEnabled ? "开" : "关"}`, () => setBrowserEnabled(!browserEnabled))}
         <Text style={muted}>只接受当前 File Bridge 会话的任务。上传仅设置文件输入框；页面处理完成后再发送消息。隐藏输入框需要本地 Desktop 补丁。</Text>
         {status?.browserError && <Text accessibilityRole="alert" style={foreground} selectable>{status.browserError}</Text>}
         {button(`插件启动时自动取得控制权：${autoStart ? "开" : "关"}`, () => setAutoStart(!autoStart))}
@@ -120,17 +120,17 @@ export function BridgeScreen({ theme, layout }: PluginScreenProps) {
     </View>
     <View style={box}>
       <Text style={{ ...foreground, fontWeight: "bold" }}>互传文件（每文件 ≤32 MiB）</Text>
-      {field("源路径：发送时填 node030 路径；取回时填 Windows 绝对路径", source, setSource)}
-      {field("接收目标：node030 全新文件绝对路径（不覆盖）", destination, setDestination)}
+      {field("源路径：发送时填 Linux 路径；取回时填 Windows 绝对路径", source, setSource)}
+      {field("接收目标：Linux 全新文件绝对路径（不覆盖）", destination, setDestination)}
       {field("接收文件名（取回或网页下载时填写）", filename, setFilename)}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {button("node030 → Windows 暂存目录", () => void submit("push"))}
-        {button("Windows → node030", () => void submit("pull"))}
+        {button("Linux → Windows 暂存目录", () => void submit("push"))}
+        {button("Windows → Linux", () => void submit("pull"))}
         {button("为网页选择上传附件", () => void submit("upload"))}
         {button("接收网页下载", () => void submit("download"))}
       </View>
       <Text style={muted}>网页动作提交后，在持有控制权的 Windows Paseo 打开对应的文件选择/保存窗口。选择完成仍须检查网页附件处理完成；通用互传无需浏览器。</Text>
-      <Text style={muted}>暂存目录是 Windows 本机路径，与 node030 的目录名无关。browser_upload 还会检查调用方的工作目录；从 node030 调用时，Paseo 0.13.0 不会自动映射到这个本地目录，因此换暂存目录本身不能保证直接网页上传。</Text>
+      <Text style={muted}>暂存目录是 Windows 本机路径，与 Linux 协调端目录无关。browser_upload 还会检查调用方工作目录，请使用 Windows 本地代理工作区内的暂存目录。</Text>
     </View>
     {selected && <View style={box}>
       <Text style={{ ...foreground, fontWeight: "bold" }}>当前任务：{selected.action} · {selected.state}</Text>

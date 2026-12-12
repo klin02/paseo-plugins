@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 const require=createRequire(import.meta.url);
 const home=process.env.PASEO_HOME||join(homedir(),'.paseo');
 const status=JSON.parse(execFileSync('paseo',['daemon','status','--json'],{encoding:'utf8'}));
-const client=createHostClient(status.listen,{clientId:'file-bridge-verification',clientType:'cli',appVersion:'0.13.0',
+const client=createHostClient(status.listen,{clientId:'file-bridge-verification',clientType:'cli',appVersion:'0.21.1',
   localCredential:async()=>(await readFile(join(home,'local-credential'),'utf8')).trim(),reconnect:{enabled:false}});
 try {
   await client.connect();

@@ -8,7 +8,7 @@ import { BrowserWorker, executeBrowserTask, localBrowserTransport, validateStage
 import { preferences } from "../shared/contracts.ts";
 
 test("browser endpoint only accepts explicit loopback daemon URLs", () => {
-  for (const browserMcpUrl of ["https://127.0.0.1:6767/mcp/agents", "http://node030:6767/mcp/agents",
+  for (const browserMcpUrl of ["https://127.0.0.1:6767/mcp/agents", "http://example-host:6767/mcp/agents",
     "http://127.0.0.1:6767/mcp/agents?callerAgentId=other", "http://user:pass@127.0.0.1:6767/mcp/agents"]) {
     assert.throws(() => preferences.schema.parse({ browserMcpUrl }));
   }

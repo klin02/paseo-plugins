@@ -1,6 +1,6 @@
 {
   "id": "file-bridge",
   "name": "File Bridge",
-  "description": "Windows 与 node030 文件互传和单机独占控制。",
-  "requirements": {"paseo": ">=0.13.0 <0.14.0"}
+  "description": "Transfer files between Windows and Linux with exclusive local worker control.",
+  "requirements": {"paseo": ">=0.21.1 <0.22.0"}
 }

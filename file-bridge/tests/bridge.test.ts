@@ -12,9 +12,9 @@ import { preferences } from "../shared/contracts.ts";
 
 test("SSH shell arguments preserve apostrophes and reject unsafe connection settings", () => {
   assert.equal(quoteUnix("a'b"), "'a'\"'\"'b'");
-  assert.throws(() => preferences.schema.parse({sshHost:"node030;id"}));
-  assert.throws(() => preferences.schema.parse({sshHost:"node030\n"}));
-  assert.throws(() => preferences.schema.parse({sshHost:"-Fbad@node030"}));
+  assert.throws(() => preferences.schema.parse({sshHost:"example-host;id"}));
+  assert.throws(() => preferences.schema.parse({sshHost:"example-host\n"}));
+  assert.throws(() => preferences.schema.parse({sshHost:"-Fbad@example-host"}));
   assert.throws(() => preferences.schema.parse({remoteScript:"/tmp/../other.py"}));
   assert.equal(preferences.schema.parse({}).stagingDirectory, "");
   assert.equal(preferences.schema.parse({stagingDirectory:"D:\\PaseoFiles"}).stagingDirectory, "D:\\PaseoFiles");
@@ -24,7 +24,7 @@ test("SSH shell arguments preserve apostrophes and reject unsafe connection sett
 });
 
 test("existing same-device sessions remain usable without claiming process ownership", () => {
-  const owner = { worker_connected:true, device_id:"a".repeat(32), device_name:"KL-BOSC", session_id:"b".repeat(32) };
+  const owner = { worker_connected:true, device_id:"a".repeat(32), device_name:"TEST-WINDOWS", session_id:"b".repeat(32) };
   assert.deepEqual(reconcileOwner("win32", owner.device_id, "new-session", false, "error", owner), { state:"connected", ownership:"same-device" });
   assert.deepEqual(reconcileOwner("win32", owner.device_id, owner.session_id, true, "connected", owner), { state:"connected", ownership:"managed" });
   assert.deepEqual(reconcileOwner("win32", owner.device_id, owner.session_id, true, "connected", {worker_connected:false}), { state:"connecting", ownership:"managed" });
@@ -39,7 +39,7 @@ test("repeat acquisition reuses same-device owner and keeps queue requests fence
   const bridge = new Bridge(async () => preferences.schema.parse({}));
   const first = await bridge.status();
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  const owner = { worker_connected:true, device_id:first.deviceId, device_name:"KL-BOSC", session_id:"b".repeat(32) };
+  const owner = { worker_connected:true, device_id:first.deviceId, device_name:"TEST-WINDOWS", session_id:"b".repeat(32) };
   const commands: string[][] = [];
   const target = bridge as unknown as { command(args: string[]): Promise<unknown> };
   const patched = mock.method(target, "command", async (args: string[]) => {

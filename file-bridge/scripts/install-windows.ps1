@@ -30,4 +30,4 @@ if ($null -ne $cli) {
     Write-Output 'Select the LOCAL Windows host in Paseo, open Settings > Plugins, and add this directory:'
     Write-Output $destination
 }
-Write-Output 'Open File Bridge on the Windows host; click acquire control and verify node030 shows this computer.'
+Write-Output 'Open File Bridge on the Windows host; click acquire control and verify the coordinator shows this computer.'

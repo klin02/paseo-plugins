@@ -30,7 +30,7 @@ Check the plugin's manifest and documentation for its supported Paseo versions a
 ```sh
 npm install --ignore-scripts
 npm run typecheck
-npm test
+npm test # Linux test suites; see plugin docs for Windows-specific portable checks
 ```
 
 See each plugin's documentation for browser, mobile, and external-service checks.
