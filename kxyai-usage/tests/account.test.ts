@@ -16,6 +16,10 @@ test("account metrics renew the private session, use the configured key, and lim
   let errorReads = 0;
   let fundsReads = 0;
   let failFunds = false;
+  let failDaily = false;
+  let failMonthly = false;
+  let failHistory = false;
+  let afterClear = false;
   let failUsage = false;
   let emptyUsage = false;
   let now = 1_000_000;
@@ -33,9 +37,47 @@ test("account metrics renew the private session, use the configured key, and lim
     if (bearer === "Bearer old-access") return new Response(null, { status: 401 });
     assert.equal(bearer, "Bearer new-access");
     switch (request.pathname) {
+      case "/api/v1/usage/stats": {
+        assert.deepEqual([...request.searchParams], [
+          ["start_date", "2026-12-16"], ["end_date", "2026-12-16"], ["timezone", "Asia/Shanghai"],
+        ]);
+        return failDaily ? new Response(null, { status: 503 }) : json({ total_cost: 729, total_actual_cost: 0 });
+      }
+      case "/api/v1/usage/dashboard/models": {
+        const start = request.searchParams.get("start_date");
+        assert.ok(start === "2026-12-01" || start === "2026-12-16");
+        assert.deepEqual([...request.searchParams], [
+          ["start_date", start], ["end_date", "2026-12-16"], ["timezone", "Asia/Shanghai"],
+        ]);
+        if (start === "2026-12-01" && failMonthly) return new Response(null, { status: 503 });
+        return json({ start_date: start, end_date: "2026-12-16", models: start === "2026-12-16" ? [] : [
+          { model: "low", actual_cost: 12, cost: 280 }, { model: "high", actual_cost: 60, cost: 61 },
+        ] });
+      }
       case "/api/v1/auth/me":
         fundsReads++;
-        return failFunds ? new Response(null, { status: 503 }) : json({ balance: 2900, total_recharged: 3000 });
+        return failFunds ? new Response(null, { status: 503 }) : json({
+          balance: afterClear ? 950 : 2900, total_recharged: afterClear ? 4000 : 3000,
+        });
+      case "/api/v1/redeem/history": {
+        const page = Number(request.searchParams.get("page"));
+        if (page === 2 && failHistory) return new Response(null, { status: 503 });
+        if (afterClear) {
+          const items = page === 1 ? [
+            { type: "admin_balance", value: -20, used_at: "2026-12-11T18:00:00+08:00", notes: "管理员扣减" },
+            { type: "admin_balance", value: -2600, used_at: "2026-12-11T12:48:29+08:00",
+              notes: "历史余额清理（北京时间 2026-12-11 00:00 前余额失效，保留当日已兑换且尚未消费的余额）" },
+          ] : [
+            { type: "balance", value: 1000, used_at: "2026-12-10T16:00:00Z" },
+            { type: "balance", value: 3000, used_at: "2026-12-10T23:59:59+08:00" },
+          ];
+          return json({ items, page, pages: 2, total: 4 });
+        }
+        const items = page === 1
+          ? [{ type: "admin_balance", value: -80 }, { type: "admin_balance", value: 500 }]
+          : [{ type: "balance", value: -5 }, { type: "admin_concurrency", value: -10 }];
+        return json({ items, page, pages: 2, total: 4 });
+      }
       case "/api/v1/keys": return json({ items: [{ id: 1, key: "other" }, { id: 2, key: "configured" }] });
       case "/api/v1/keys/2": return json({ current_concurrency: 4 + concurrencyReads++ });
       case "/api/v1/usage":
@@ -57,13 +99,28 @@ test("account metrics renew the private session, use the configured key, and lim
       default: throw new Error("Unexpected endpoint");
     }
   };
-  const read = createAccountReader(file, fetchAccount);
+  const { readTelemetry: read, readCosts } = createAccountReader(file, fetchAccount);
   try {
     assert.deepEqual(await read("configured"), { status: "unauthorized" });
     await writeFile(file, JSON.stringify({ access_token: "old-access", refresh_token: "old-refresh" }), { mode: 0o600 });
     const first = read("configured");
     assert.equal(read("configured"), first);
-    const result = await first;
+    const date = new Date("2026-12-15T16:00:00Z");
+    const [result, costs] = await Promise.all([first, readCosts(date)]);
+    assert.deepEqual(costs, {
+      todayActualCost: 0,
+      modelCosts: { today: [], month: [{ model: "high", cost: 60 }, { model: "low", cost: 12 }] },
+      stale: { spending: false, today: false, month: false },
+    });
+    failDaily = failMonthly = true;
+    assert.deepEqual(await readCosts(date), {
+      ...costs, stale: { spending: true, today: false, month: true },
+    });
+    const fresh = createAccountReader(file, fetchAccount);
+    assert.deepEqual(await fresh.readCosts(date), {
+      todayActualCost: undefined, modelCosts: { today: [], month: undefined },
+      stale: { spending: false, today: false, month: false },
+    });
     assert.equal(result.status, "ready");
     assert.equal(result.concurrency, 4);
     assert.equal(result.averageUploadMs, 1200);
@@ -71,7 +128,7 @@ test("account metrics renew the private session, use the configured key, and lim
     assert.equal(result.averageTps, 42);
     assert.equal(result.channels, null);
     assert.deepEqual(result.errors, []);
-    assert.deepEqual(result.addOnFunds, { balance: 2900, totalRecharged: 3000 });
+    assert.deepEqual(result.addOnFunds, { balance: 2900, used: 15 });
     assert.equal(refreshes, 1);
     assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { access_token: "new-access", refresh_token: "new-refresh" });
     assert.equal((await stat(file)).mode & 0o777, 0o600);
@@ -103,7 +160,7 @@ test("account metrics renew the private session, use the configured key, and lim
 
     const performanceFile = join(directory, "performance.json");
     assert.equal((await stat(performanceFile)).mode & 0o777, 0o600);
-    const restarted = createAccountReader(file, fetchAccount);
+    const { readTelemetry: restarted } = createAccountReader(file, fetchAccount);
     failUsage = true;
     const staleUsage = { ...stale, stale: { ...stale.stale, addOnFunds: false } };
     assert.deepEqual(await restarted("configured"), { ...staleUsage, concurrency: 11 });
@@ -112,6 +169,17 @@ test("account metrics renew the private session, use the configured key, and lim
     assert.deepEqual(await restarted("configured", true), { ...staleUsage, concurrency: 12 });
     emptyUsage = false;
     assert.deepEqual(await restarted("configured", true), { ...result, concurrency: 13 });
+
+    failHistory = true;
+    const partial = await restarted("configured", true);
+    assert.equal(partial.status, "ready");
+    assert.deepEqual(partial.addOnFunds, { balance: 2900, used: null });
+
+    failHistory = false;
+    afterClear = true;
+    const currentCycle = await restarted("configured", true);
+    assert.equal(currentCycle.status, "ready");
+    assert.deepEqual(currentCycle.addOnFunds, { balance: 950, used: 30 });
   } finally {
     await rm(directory, { recursive: true });
   }

@@ -1,0 +1,17 @@
+{
+  "id": "node-web",
+  "name": "Node Web",
+  "description": "在工作区内查看和操作 Paseo 主机上的网页。",
+  "requirements": {
+    "paseo": ">=0.21.1"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--workspaces=false"
+    ]
+  ]
+}

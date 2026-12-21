@@ -15,9 +15,8 @@ import sqlite3
 import tempfile
 import time
 
-GEMINI_API = 24
 NON_GEMINI_APIS = {26, 31, 32}
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 NANOSECONDS = 1_000_000_000
 HOUR_NS = 3600 * NANOSECONDS
 DAY_NS = 24 * HOUR_NS
@@ -110,14 +109,13 @@ def model_metadata(blob):
                 elif (key, kind) == (20, 2):
                     pair = {f: decode_text(v) for f, w, v in fields(data) if f in (1, 2) and w == 2}
                     non_gemini |= pair.get(1) == "used_non_gemini_model" and pair.get(2) == "true"
+    display_model = re.sub(r"\s+\([^)]*\)$", "", display).strip() if re.match(r"gemini\s", display, re.I) else None
     if non_gemini or re.search(r"(?:^|[/ :])(?:claude|gpt|o[134])(?:[- ]|$)", response or display, re.I):
         model = ""
     else:
         gemini_id = re.search(r"(?:^|[/ :])(gemini-[a-z0-9][a-z0-9.-]*)(?:$|[/ :])", response, re.I)
-        model = gemini_id.group(1).lower() if gemini_id else None
-        if model is None and re.match(r"gemini\s", display, re.I):
-            model = re.sub(r"\s+\([^)]*\)$", "", display).strip()
-    return steps, enum_id, model
+        model = gemini_id.group(1).lower() if gemini_id else display_model
+    return steps, enum_id, model, display_model
 
 
 def step_usage(blob):
@@ -158,9 +156,9 @@ def scan_db(path):
         for (blob,) in db.execute("SELECT data FROM gen_metadata ORDER BY idx"):
             if not blob:
                 continue
-            steps, enum_id, model = model_metadata(blob)
+            steps, enum_id, model, display = model_metadata(blob)
             for step in steps:
-                step_models[step] = (enum_id, model)
+                step_models[step] = (enum_id, model, display)
             if enum_id and model is not None:
                 enum_models[enum_id].add(model)
 
@@ -171,11 +169,11 @@ def scan_db(path):
             if usage is None:
                 continue
             message_id, timestamp_ns, enum_id, provider, tokens = usage
-            metadata_enum, model = step_models.get(step, (0, None))
+            metadata_enum, model, display = step_models.get(step, (0, None, None))
             # A usage record can name a different model from the enclosing generation.
             if enum_id and metadata_enum and enum_id != metadata_enum:
-                model = None
-            records.append((message_id, timestamp_ns, enum_id or metadata_enum, provider, tokens, model))
+                model = display = None
+            records.append((message_id, timestamp_ns, enum_id or metadata_enum, provider, tokens, model, display))
 
     return records, {key: sorted(models) for key, models in enum_models.items()}
 
@@ -323,10 +321,11 @@ def summarize(directory, cache_path, weekly_reset=None, *, now_ns=None):
         save_cache(cache_path, directory, entries)
 
     models = {}
+    display_names = defaultdict(set)
     seen = set()
     # When a copied step has missing model information, prefer the annotated copy.
     records.sort(key=lambda row: (not row[1], row[5] is None))
-    for message_id, timestamp_ns, enum_id, provider, tokens, model in records:
+    for message_id, timestamp_ns, enum_id, provider, tokens, model, display in records:
         if message_id and message_id in seen:
             continue
         if message_id:
@@ -342,17 +341,20 @@ def summarize(directory, cache_path, weekly_reset=None, *, now_ns=None):
         if model == "" or provider in NON_GEMINI_APIS:
             continue
         if model is None:
-            if provider != GEMINI_API:
-                result["unclassifiedCalls"] += 1
-                continue
-            model = "Gemini (unknown model)"
+            result["unclassifiedCalls"] += 1
+            continue
 
         if model not in models:
             models[model] = {"model": model, **empty_totals()}
+        if display:
+            display_names[model].add(display)
         for period in periods:
             count(models[model][period], tokens)
             count(result[period], tokens)
 
+    for model, names in display_names.items():
+        if len(names) == 1:
+            models[model]["displayModel"] = next(iter(names))
     result["models"] = sorted(
         models.values(),
         key=lambda row: (-row["daily"]["tokens"], -(row["weekly"] or tally())["tokens"], row["model"]),

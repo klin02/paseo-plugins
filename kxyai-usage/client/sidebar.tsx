@@ -1,5 +1,5 @@
 import { useRpc, type PluginPopoverProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -20,12 +20,8 @@ const rankingPeriods = [
 function useQuota(hostId: string, poll = false) {
   const get = useRpc(getQuota);
   return useQuery({
-    queryKey: ["kxyai-quota-rankings", hostId],
-    queryFn: async () => {
-      const result = await get({});
-      if ("error" in result) throw new Error(result.error);
-      return result;
-    },
+    queryKey: ["kxyai-account-quota", hostId],
+    queryFn: () => get({}),
     staleTime: quotaRefreshMs,
     refetchInterval: poll ? quotaRefreshMs : false,
     retry: false,
@@ -75,8 +71,8 @@ function tokensPerSecond(tps: number | null) {
   return tps == null ? "—" : tps.toFixed(1);
 }
 
-function formatAddOnFunds(funds?: { balance: number; totalRecharged: number | null } | null) {
-  const used = funds?.totalRecharged == null ? "—" : usd.format(funds.totalRecharged - funds.balance);
+function formatAddOnFunds(funds?: { balance: number; used?: number | null } | null) {
+  const used = funds?.used == null ? "—" : usd.format(funds.used);
   const balance = funds ? usd.format(funds.balance) : "—";
   return `${used} / ${balance}`;
 }
@@ -169,9 +165,10 @@ function geminiPeriod(data: AgySnapshot | undefined, period: "daily" | "weekly")
   const tally = end && Date.parse(end) > Date.now() ? data?.[period] : null;
   const models = tally && data ? data.models.flatMap(row => {
     const usage = row[period];
-    return usage?.calls ? [{ model: row.model, usage, cost: geminiCost(row.model, usage) }] : [];
+    return usage?.calls ? [{ model: row.model, usage, cost: geminiCost(row.model, usage, row.rate) }] : [];
   }) : [];
-  const price = tally ? formatEstimate(totalGeminiCost(models.map(row => row.cost))) : "—";
+  const { total, partial } = totalGeminiCost(models.map(row => row.cost));
+  const price = tally ? `${formatEstimate(total)}${partial ? " (部分)" : ""}` : "—";
   return { tally, models, price };
 }
 
@@ -191,7 +188,11 @@ function QuotaPopover({ host, theme }: PluginPopoverProps) {
   const money = { color: theme.colors.foreground };
   const isFetching = quota.isFetching || telemetry.isFetching || local.isFetching;
   return (
-    <View style={{ padding: 16, gap: 12 }}>
+    <ScrollView
+      style={{ flex: 1, minHeight: 0 }}
+      contentContainerStyle={{ padding: 16, gap: 12 }}
+      testID="kxyai-usage-scroll"
+    >
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}>
         <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>KXYAI usage</Text>
         <Pressable
@@ -203,8 +204,10 @@ function QuotaPopover({ host, theme }: PluginPopoverProps) {
         </Pressable>
       </View>
       {error && <Text style={muted}>Refresh failed. {error.message}</Text>}
+      {data && data.todayActualCost == null && !error &&
+        <Text style={muted}>{data.accountError ?? "KXYAI website daily costs are unavailable."}</Text>}
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }} testID="kxyai-today-actual-cost">
-        <Text style={muted}>Daily</Text>
+        <Text style={muted}>Daily{data?.todayActualCost != null && (error || data.stale?.spending) ? " (stale)" : ""}</Text>
         <Text style={money}>{todayCost} / {dailyLimit}</Text>
       </View>
       {data?.periods.filter(({ id }) => id !== "daily").map(({ id, label, used, limit }) => (
@@ -234,8 +237,8 @@ function QuotaPopover({ host, theme }: PluginPopoverProps) {
               </View>)}
             </View>;
           })}
-          {(agy.skippedDbs > 0 || agy.unclassifiedCalls > 0) &&
-            <Text style={muted}>未计入：{agy.skippedDbs} 个未读取的数据库，{agy.unclassifiedCalls} 次模型未识别的调用。</Text>}
+          {agy.skippedDbs > 0 &&
+            <Text style={muted}>有 {agy.skippedDbs} 个数据库未能读取。</Text>}
         </> : !local.isError && <Text style={muted}>正在统计本机 agy 会话…</Text>}
       </View>
       <View style={{ gap: 8 }}>
@@ -244,7 +247,9 @@ function QuotaPopover({ host, theme }: PluginPopoverProps) {
       </View>
       {data && rankingPeriods.map(({ id, label }) => (
         <View key={id} style={{ gap: 8 }} testID={`kxyai-model-costs-${id}`}>
-          <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>Model costs · {label}</Text>
+          <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>
+            Model costs · {label}{data.modelCosts[id] && (error || data.stale?.[id]) ? " (stale)" : ""}
+          </Text>
           {data.modelCosts[id]?.length ? data.modelCosts[id].map(({ model, cost }) => (
             <View key={model} style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}>
               <Text style={{ color: theme.colors.foregroundMuted, flexShrink: 1 }}>{model}</Text>
@@ -253,11 +258,11 @@ function QuotaPopover({ host, theme }: PluginPopoverProps) {
               </Text>
             </View>
           )) : (
-            <Text style={{ color: theme.colors.foregroundMuted }}>No model costs reported.</Text>
+            <Text style={muted}>{data.modelCosts[id] ? "No model costs reported." : "Model costs unavailable."}</Text>
           )}
         </View>
       ))}
-    </View>
+    </ScrollView>
   );
 }
 
@@ -269,7 +274,7 @@ export function QuotaSidebar({ host, theme, openPopover }: PluginSidebarItemProp
   const agy = local.data?.status === "ready" ? local.data.data : undefined;
   const actualCost = data?.todayActualCost;
   const cost = actualCost == null ? "—" : usd.format(actualCost);
-  const usage = `今日 ${cost}${isError && actualCost != null ? " (旧)" : ""}`;
+  const usage = `今日 ${cost}${actualCost != null && (isError || data?.stale?.spending) ? " (旧)" : ""}`;
   const metrics = telemetry.data?.status === "ready" ? telemetry.data : null;
   const oldPerformance = telemetry.isError || metrics?.stale?.usage;
   const funds = metrics?.addOnFunds;

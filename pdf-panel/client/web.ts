@@ -41,18 +41,17 @@ export async function savePdf(name: string, bytes: Uint8Array | undefined, repor
   try {
     if (window.isSecureContext && typeof window.showSaveFilePicker === "function") {
       update("choosing", "请选择保存位置；保存对话框可能在其他窗口后面。");
-      let handle;
       try {
-        handle = await window.showSaveFilePicker({ suggestedName: name,
+        const handle = await window.showSaveFilePicker({ suggestedName: name,
           types: [{ description: "PDF", accept: { "application/pdf": [".pdf"] } }] });
+        writer = await handle.createWritable();
       } catch (error) {
-        // Some desktop clients expose this API but block it; the browser download remains available.
+        // A desktop client can return a handle and still deny opening its writable stream.
         if (!["SecurityError", "NotAllowedError", "NotSupportedError"].includes((error as { name?: string })?.name || "")) throw error;
         const blocked = error as { name: string; message?: string };
-        fallbackReason = `保存对话框不可用：${blocked.name}: ${blocked.message || ""}`.slice(0, 700);
+        fallbackReason = `无法直接保存：${blocked.name}: ${blocked.message || ""}`.slice(0, 700);
       }
-      if (handle) {
-        writer = await handle.createWritable();
+      if (writer) {
         update("saving", "正在写入文件。", 0);
         for (let offset = 0; offset < bytes.length; offset += 1024 * 1024) {
           const chunk = bytes.subarray(offset, offset + 1024 * 1024);

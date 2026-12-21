@@ -19,7 +19,7 @@ export const performanceSnapshot = z.object({
 
 export const addOnFunds = z.object({
   balance: z.number(),
-  totalRecharged: metric,
+  used: metric.optional(),
 });
 
 export const getTelemetry = defineRpc({

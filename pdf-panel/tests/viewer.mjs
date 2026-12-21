@@ -324,6 +324,18 @@ try {
   await frame.locator('#download').click(); await fallbackDownload;
   await page.waitForFunction(() => window.downloadEvents.at(-1)?.message.includes('SecurityError'));
   assert.equal(await page.evaluate(() => window.downloadEvents.at(-1).phase), 'handed-off');
+  await page.evaluate(() => {
+    window.showSaveFilePicker = async () => ({ createWritable: async () => {
+      throw new DOMException('Failed to execute createWritable on FileSystemFileHandle', 'NotAllowedError');
+    } });
+  });
+  const writerDeniedDownload = page.waitForEvent('download');
+  await frame.locator('#download').click();
+  const writerFallback = await writerDeniedDownload;
+  assert.equal(writerFallback.suggestedFilename(), 'paper.pdf');
+  assert.deepEqual(await readFile(await writerFallback.path()), await readFile('tests/short.pdf'));
+  await page.waitForFunction(() => window.downloadEvents.at(-1)?.phase === 'handed-off'
+    && window.downloadEvents.at(-1)?.message.includes('NotAllowedError'));
   // An exception while starting the browser download must be visible as a failure.
   const anchorFailure = await page.evaluate(async () => {
     const original = URL.createObjectURL;

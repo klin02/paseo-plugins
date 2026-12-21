@@ -1,0 +1,9 @@
+{
+  "id": "paseo-progress",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.1"
+  },
+  "name": "Paseo JobWatch",
+  "description": "Live job summaries and linked subagent details without model prompts."
+}

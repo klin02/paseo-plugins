@@ -1,0 +1,43 @@
+{
+  "name": "paseo-jobwatch",
+  "private": true,
+  "version": "0.0.0",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/",
+    "progress.mjs",
+    "fleet-check.mjs"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test judge.test.mjs"
+  },
+  "devDependencies": {
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "paseo-jobwatch": "progress.mjs"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.21.1",
+    "@getpaseo/plugin": "0.21.1",
+    "zod": "^4.4.3"
+  }
+}

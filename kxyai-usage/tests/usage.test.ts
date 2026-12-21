@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchUsage, keyFromDshCredentials, modelCostRanges, subscriptionReport } from "../server/usage.ts";
+import { fetchUsage, keyFromDshCredentials, subscriptionReport } from "../server/usage.ts";
 
 test("reads only the SUB2API key from the DSH refs block", () => {
   assert.equal(keyFromDshCredentials("refs:\n  SUB2API_API_KEY: 'test-key'\n"), "test-key");
@@ -49,51 +49,4 @@ test("sends the bearer only to the usage endpoint and reports rejected credentia
     return new Response(null, { status: 401 });
   });
   assert.deepEqual(report, { status: "unavailable", problem: { kind: "rejected", status: 401 } });
-});
-
-test("sorts model fees by actual cost and keeps quotas when model stats are absent or malformed", async () => {
-  const quota = {
-    isValid: true,
-    unit: "USD",
-    subscription: { daily_limit_usd: 100, daily_usage_usd: 15 },
-  };
-  const read = (extra: object) => fetchUsage("test-key", async () => Response.json({ ...quota, ...extra }));
-  const report = await read({ model_stats: [
-    { model: "flash", cost: 40, actual_cost: 0.002 },
-    { model: "sol", cost: 20, actual_cost: 10 },
-  ] });
-  assert.equal(report.status, "available");
-  assert.deepEqual(report.modelCosts, [{ model: "sol", cost: 10 }, { model: "flash", cost: 0.002 }]);
-
-  for (const extra of [{}, { model_stats: [{ model: "sol", actual_cost: "10" }] }]) {
-    const report = await read(extra);
-    assert.equal(report.status, "available");
-    assert.equal(report.modelCosts, undefined);
-    assert.equal(report.balances?.[0].used, 15);
-  }
-});
-
-test("uses Shanghai calendar boundaries for today's and this month's model costs", async () => {
-  assert.deepEqual(modelCostRanges(new Date("2026-11-30T15:59:59Z")), {
-    today: "2026-11-30", month: "2026-11-01",
-  });
-  const ranges = modelCostRanges(new Date("2026-11-30T16:00:00Z"));
-  assert.deepEqual(ranges, { today: "2026-12-01", month: "2026-12-01" });
-  await fetchUsage("test-key", async (url) => {
-    assert.equal(url, "https://api.kxyai.top/v1/usage?start_date=2026-12-01");
-    return new Response(null, { status: 401 });
-  }, ranges.month);
-});
-
-test("reports today's actual cost independently of the subscription counter", async () => {
-  const costs = { isValid: true, unit: "USD", usage: { today: { actual_cost: 431.85 } } };
-  const read = (data: object) => fetchUsage("test-key", async () => Response.json(data));
-  const report = await read({
-    ...costs, subscription: { daily_limit_usd: 360, daily_usage_usd: 360.05 },
-  });
-  assert.equal(report.status, "available");
-  assert.equal(report.todayActualCost, 431.85);
-  assert.equal(report.balances?.[0].used, 360.05);
-  assert.equal((await read(costs)).todayActualCost, 431.85);
-  assert.equal((await read({ ...costs, isValid: false })).todayActualCost, undefined);
 });

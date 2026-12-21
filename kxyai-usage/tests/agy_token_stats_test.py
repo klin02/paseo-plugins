@@ -38,10 +38,12 @@ def timestamp_field(field, timestamp):
     return bytes_field(field, int_field(1, whole) + int_field(2, fraction))
 
 
-def add_step(db, index, message_id, model, created, completed, provider, enum_id, *, tokens=(100, 20, 5, 40)):
+def add_step(db, index, message_id, model, created, completed, provider, enum_id, *, tokens=(100, 20, 5, 40), display=None):
     gen_meta = int_field(3, enum_id)
     if model:
         gen_meta += bytes_field(19, model)
+    if display:
+        gen_meta += bytes_field(21, display)
     db.execute(
         "INSERT INTO gen_metadata VALUES (?, ?)",
         (index, bytes_field(1, gen_meta) + int_field(2, index)),
@@ -85,6 +87,20 @@ class AgyTokenStatsTest(unittest.TestCase):
     def summarize(self):
         return summarize(self.root, self.cache, self.weekly, now_ns=self.now)
 
+    def test_pricing_hint_is_unambiguous_and_preserves_response_id(self):
+        with open_conversation(self.root / 'first.db') as db:
+            self.add(db, 1, 'a', 'gemini-4-helium', self.now, None, display='Gemini Helium (XHigh)')
+            self.add(db, 2, 'b', 'gemini-4-neon-r', self.now, None, display='Gemini 4 Neon (High)')
+        result = self.summarize()
+        self.assertEqual({r['model']: r['displayModel'] for r in result['models']},
+                         {'gemini-4-helium': 'Gemini Helium', 'gemini-4-neon-r': 'Gemini 4 Neon'})
+        self.assertEqual(self.summarize(), result)
+        with open_conversation(self.root / 'other.db') as db:
+            self.add(db, 1, 'c', 'gemini-4-neon-r', self.now, None, display='Gemini 4 Carbon')
+        rows = {r['model']: r for r in self.summarize()['models']}
+        self.assertNotIn('displayModel', rows['gemini-4-neon-r'])
+        self.assertEqual(rows['gemini-4-neon-r']['daily']['calls'], 2)
+
     def test_reconciles_models_and_deduplicates_between_databases(self):
         before_daily = self.start - 1
         with open_conversation(self.root / "first.db") as db:
@@ -95,6 +111,7 @@ class AgyTokenStatsTest(unittest.TestCase):
             before_weekly = self.start - 8 * HOUR - 1
             self.add(db, 5, "historical-step", "gemini-4-neon", before_weekly, before_weekly)
             self.add(db, 6, "historical-unknown", "", before_weekly, before_weekly, provider=1, enum_id=0)
+            self.add(db, 7, "unknown-gemini-step", "", self.start, self.start, provider=24, enum_id=0)
         with open_conversation(self.root / "second.db") as db:
             self.add(db, 1, "copied-step", "", before_daily, self.start)
             self.add(db, 2, "carbon-step", "gemini-4-carbon", self.now, None, enum_id=300)
@@ -111,7 +128,7 @@ class AgyTokenStatsTest(unittest.TestCase):
             "cacheReadTokens": 120, "cacheWriteTokens": 15,
         })
         self.assertEqual(result["skippedDbs"], 1)
-        self.assertEqual(result["unclassifiedCalls"], 1)
+        self.assertEqual(result["unclassifiedCalls"], 2)
         self.assertEqual(set(row["model"] for row in result["models"]), {"gemini-4-neon", "gemini-4-carbon"})
         cache_text = self.cache.read_text()
         self.assertNotIn("copied-step", cache_text)

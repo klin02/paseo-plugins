@@ -24,24 +24,6 @@ const usageSchema = z.object({
   }).nullish(),
 });
 
-const modelStatsSchema = z.object({
-  model_stats: z.array(z.object({
-    model: z.string().min(1),
-    actual_cost: z.number().nonnegative(),
-  })).nullish(),
-});
-
-const todayCostSchema = z.object({
-  isValid: z.literal(true),
-  unit: z.literal("USD"),
-  usage: z.object({ today: z.object({ actual_cost: amount }) }),
-});
-
-type UsageWithModelCosts = UsageReport & {
-  modelCosts?: { model: string; cost: number }[];
-  todayActualCost?: number;
-};
-
 const periods = [
   { id: "daily", label: "Daily", shortLabel: "Day" },
   { id: "weekly", label: "Weekly", shortLabel: "Week" },
@@ -111,24 +93,12 @@ export function subscriptionReport(raw: unknown): UsageReport {
   return { status: "available", planLabel: planName ?? undefined, windows, balances };
 }
 
-const usageDate = new Intl.DateTimeFormat("sv-SE", {
-  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-});
-
-export function modelCostRanges(now = new Date()) {
-  const today = usageDate.format(now);
-  return { today, month: `${today.slice(0, 7)}-01` };
-}
-
 export async function fetchUsage(
   key: string,
   fetchApi: typeof fetch = fetch,
-  startDate?: string,
-): Promise<UsageWithModelCosts> {
+): Promise<UsageReport> {
   try {
-    const url = new URL("https://api.kxyai.top/v1/usage");
-    if (startDate) url.searchParams.set("start_date", startDate);
-    const response = await fetchApi(url.href, {
+    const response = await fetchApi("https://api.kxyai.top/v1/usage", {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
@@ -137,18 +107,7 @@ export async function fetchUsage(
       return { status: "unavailable", problem: { kind: "rejected", status: response.status } };
     }
     if (!response.ok) return { status: "error", error: `KXYAI usage returned HTTP ${response.status}.` };
-    const raw: unknown = await response.json();
-    const report = subscriptionReport(raw);
-    const today = todayCostSchema.safeParse(raw);
-    const todayActualCost = today.success ? today.data.usage.today.actual_cost ?? undefined : undefined;
-    if (report.status !== "available" && todayActualCost == null) return report;
-    const stats = modelStatsSchema.safeParse(raw);
-    const modelCosts = stats.success
-      ? stats.data.model_stats
-          ?.map(({ model, actual_cost }) => ({ model, cost: actual_cost }))
-          .sort((a, b) => b.cost - a.cost || a.model.localeCompare(b.model))
-      : undefined;
-    return { ...report, modelCosts, todayActualCost };
+    return subscriptionReport(await response.json());
   } catch (error) {
     return {
       status: "error",

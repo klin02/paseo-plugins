@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { cachedWeeklyReset } from "./agy-windows.ts";
 import { agySnapshot } from "../shared/agy.ts";
+import { geminiRate } from "../shared/gemini-cost.ts";
+import { createPriceReader } from "./gemini-prices.ts";
 
 const run = promisify(execFile);
 type Snapshot = z.infer<typeof agySnapshot>;
@@ -26,6 +28,7 @@ async function scan() {
 }
 
 export function createAgyReader() {
+  const readPrices = createPriceReader();
   let current: { data: Snapshot; at: number; generation: number } | undefined;
   let pending: Promise<Snapshot> | undefined;
   let failedAt = 0;
@@ -39,7 +42,8 @@ export function createAgyReader() {
     const failure = "无法读取本机 agy 用量，请检查会话目录及 Python 环境。";
     if (Date.now() - failedAt < 15_000) throw new Error(failure);
     if (!pending) {
-      pending = scan().then(data => {
+      pending = Promise.all([scan(), readPrices()]).then(([data, rates]) => {
+        for (const row of data.models) row.rate = geminiRate(row.model, row.displayModel, rates);
         current = { data, at: Date.now(), generation };
         return data;
       }).catch(() => {

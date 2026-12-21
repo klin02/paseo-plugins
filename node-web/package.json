@@ -1,0 +1,22 @@
+{
+  "name": "paseo-node-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "playwright-core": "1.64.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "@getpaseo/plugin": "0.21.1",
+    "@getpaseo/client": "0.21.1",
+    "zod": "^4.4.3"
+  }
+}
