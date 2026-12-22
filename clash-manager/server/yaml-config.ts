@@ -1493,9 +1493,10 @@ function collectResolvedMapEntries(
 }
 
 /**
- * R19-H3 & R19-M1: Bounded-memory (O(L) Int32Array), order-independent interval-union redaction
- * over the untouched input string. Avoids O(K * L) interval-object allocation and sorting while
- * guaranteeing overlapping equal-length or multi-segment credentials mask their combined coverage.
+ * R19-H3, R19-M1 & R20-H1: Bounded-memory (O(L) Int32Array), order-independent interval-union
+ * redaction over the untouched input string. Supports an optional `mergedPlaceholder` (default
+ * `••••••••`; e.g. `https://••••` during early diagnostic URL masking so overlapping known URLs
+ * preserve scheme recognition for Step 2 generic URL matching).
  */
 function applyBoundedIntervalRedactions(
   text: string,
@@ -1503,12 +1504,14 @@ function applyBoundedIntervalRedactions(
   opts: {
     includeSlashKeysUnder4?: boolean;
     skipPureBulletKeys?: boolean;
+    mergedPlaceholder?: string;
     seedSpans?: (recordSpan: (start: number, end: number, replacement: string) => void) => void;
   } = {},
 ): string {
   const L = text.length;
   if (L === 0 || redactedValues.size === 0) return text;
 
+  const fallbackMask = opts.mergedPlaceholder ?? "••••••••";
   const maxEnd = new Int32Array(L);
   const exactRep = new Map<number, string>();
   let anyRecorded = false;
@@ -1520,13 +1523,13 @@ function applyBoundedIntervalRedactions(
     const prevEnd = maxEnd[start];
     if (clampedEnd > prevEnd) {
       maxEnd[start] = clampedEnd;
-      if (prevEnd > 0 || replacement === "••••••••") {
+      if (prevEnd > 0 || replacement === fallbackMask) {
         exactRep.delete(start);
       } else {
         exactRep.set(start, replacement);
       }
     } else if (clampedEnd === prevEnd) {
-      const prevRep = exactRep.get(start) ?? "••••••••";
+      const prevRep = exactRep.get(start) ?? fallbackMask;
       if (prevRep !== replacement) {
         exactRep.delete(start);
       }
@@ -1550,7 +1553,7 @@ function applyBoundedIntervalRedactions(
       continue;
     }
 
-    if (masked === "••••••••") {
+    if (masked === fallbackMask) {
       let fullMaskHorizon = 0;
       let scanCursor = 0;
       let pos = 0;
@@ -1608,7 +1611,7 @@ function applyBoundedIntervalRedactions(
     }
     const curStart = i;
     let curEnd = firstEnd;
-    const curRep = exactRep.get(i) ?? "••••••••";
+    const curRep = exactRep.get(i) ?? fallbackMask;
     let mergedMultiple = false;
     let j = curStart + 1;
     while (j < curEnd) {
@@ -1617,19 +1620,46 @@ function applyBoundedIntervalRedactions(
         if (nextEnd > curEnd) {
           curEnd = nextEnd;
           mergedMultiple = true;
-        } else if (curRep !== "••••••••") {
+        } else if (curRep !== fallbackMask) {
           mergedMultiple = true;
         }
       }
       j += 1;
     }
     if (curStart > cursor) out += text.slice(cursor, curStart);
-    out += mergedMultiple ? "••••••••" : curRep;
+    out += mergedMultiple ? fallbackMask : curRep;
     cursor = curEnd;
     i = curEnd;
   }
   if (cursor < L) out += text.slice(cursor);
   return out;
+}
+
+/**
+ * R19-H4 & R20-H3: Deterministically reconcile a reconstructed string against non-bullet
+ * credential keys (e.g. a password equal to `••••••••.yaml`) up to a bounded fixpoint.
+ */
+function reconcileReconstructedText(
+  initial: string,
+  redactedValues: ReadonlyMap<string, string>,
+  includeSlashKeysUnder4 = false,
+): string {
+  let cur = initial;
+  for (let round = 0; round < 4; round += 1) {
+    if (!cur || /^•+$/.test(cur)) break;
+    const exactPost = redactedValues.get(cur);
+    if (exactPost !== undefined && exactPost !== cur) {
+      cur = exactPost;
+      continue;
+    }
+    const next = applyBoundedIntervalRedactions(cur, redactedValues, {
+      includeSlashKeysUnder4,
+      skipPureBulletKeys: true,
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
 }
 
 export function sanitizeTextWithRedactions(
@@ -1639,7 +1669,9 @@ export function sanitizeTextWithRedactions(
   if (!value || redactedValues.size === 0) return value;
   const exact = redactedValues.get(value);
   if (exact !== undefined) return exact;
-  return applyBoundedIntervalRedactions(value, redactedValues);
+  const out = applyBoundedIntervalRedactions(value, redactedValues);
+  if (out === value) return out;
+  return reconcileReconstructedText(out, redactedValues);
 }
 
 /**
@@ -1778,15 +1810,8 @@ export function sanitizeProviderPath(
   });
 
   if (reconstructed === pathVal) return reconstructed;
-  // R19-H4: Reconcile reconstructed path against non-bullet credential keys (e.g. `••••••••.yaml`).
-  if (!/^•+$/.test(reconstructed)) {
-    const exactPost = redactedValues.get(reconstructed);
-    if (exactPost !== undefined) return exactPost;
-  }
-  return applyBoundedIntervalRedactions(reconstructed, redactedValues, {
-    includeSlashKeysUnder4: true,
-    skipPureBulletKeys: true,
-  });
+  // R19-H4 & R20-H3: Reconcile reconstructed path against non-bullet credential keys (e.g. `••••••••.yaml`).
+  return reconcileReconstructedText(reconstructed, redactedValues, true);
 }
 
 function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolean {
@@ -1802,14 +1827,15 @@ function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolea
 }
 
 /**
- * R13-H4, R14-H4, R15-H1, R16-H1, R17-H1, R18-H1 & R19-H1: Sanitize subprocess validator
- * (`mihomo -t`) stdout/stderr by:
- * 1) early-masking complete HTTP(S) URLs with URL provenance (`plan.urlScalars`) using their
- *    scheme-preserving `maskUrl()` form so spaced URLs and shared URL+secret anchors cannot be
- *    split by the generic URL regex while incomplete values like `url: https` remain deferred,
- * 2) masking any remaining non-verbatim URLs with balanced-parenthesis boundary detection, and
- * 3) applying strongest credential redaction (including upgrading promoted URL+secret anchors
- *    from their `maskUrl()` intermediate form to `••••••••`) and unconditional short-secret checks.
+ * R13-H4, R14-H4, R15-H1, R16-H1, R17-H1, R18-H1, R19-H1, R20-H1 & R20-M1: Sanitize subprocess
+ * validator (`mihomo -t`) stdout/stderr by:
+ * 1) aggregating URL provenance and strongest redaction mode by original text (independent of
+ *    whether fields share a YAML anchor),
+ * 2) early-masking complete known HTTP(S) URLs using `maskUrl()` and `mergedPlaceholder: "https://••••"`
+ *    so overlapping known URLs never break Step 2 scheme recognition for extended query tokens,
+ * 3) masking any remaining non-verbatim URLs with balanced-parenthesis boundary detection, and
+ * 4) applying strongest credential redaction (upgrading promoted URL+secret values to `••••••••`)
+ *    and unconditional short-secret sanitization.
  */
 export function sanitizeDiagnosticsForYaml(
   message: string,
@@ -1830,19 +1856,45 @@ export function sanitizeDiagnosticsForYaml(
     const doc = parseDocument(yamlText, { merge: true, prettyErrors: false });
     if (doc.errors.length === 0 && doc.contents) {
       const plan = buildRedactionPlan(doc);
+      // R20-M1: Aggregate URL provenance and strongest mode by original text rather than scalar identity.
+      const byOriginal = new Map<
+        string,
+        { strongestMode: RedactMode; hasUrlProvenance: boolean }
+      >();
       for (const [scalar, mode] of plan.scalars.entries()) {
         if (scalar.value == null || String(scalar.value) === "") continue;
         const original = String(scalar.value);
+        const hasUrl = plan.urlScalars.has(scalar);
+        const prev = byOriginal.get(original);
+        if (!prev) {
+          byOriginal.set(original, { strongestMode: mode, hasUrlProvenance: hasUrl });
+        } else {
+          if (REDACT_PRIORITY[mode] > REDACT_PRIORITY[prev.strongestMode]) {
+            prev.strongestMode = mode;
+          }
+          if (hasUrl) prev.hasUrlProvenance = true;
+        }
+      }
+      if (extraRedactions) {
+        for (const [orig, mask] of extraRedactions.entries()) {
+          const entry = byOriginal.get(orig);
+          if (entry && mask === "••••••••") {
+            entry.strongestMode = "secret";
+          }
+        }
+      }
+
+      for (const [original, info] of byOriginal.entries()) {
+        const mode = info.strongestMode;
         const masked =
           mode === "url"
             ? maskUrl(original)
             : mode === "colon"
               ? maskColonCredential(original)
               : "••••••••";
-        const hasUrlProvenance = plan.urlScalars.has(scalar);
-        const urlSafeMask = hasUrlProvenance ? maskUrl(original) : "";
+        const urlSafeMask = info.hasUrlProvenance ? maskUrl(original) : "";
         const isCompleteKnownUrl =
-          hasUrlProvenance && isCompleteHttpUrlForEarlyMask(original, urlSafeMask);
+          info.hasUrlProvenance && isCompleteHttpUrlForEarlyMask(original, urlSafeMask);
 
         if (masked !== original) {
           const existing = redactionMap.get(original);
@@ -1859,8 +1911,6 @@ export function sanitizeDiagnosticsForYaml(
             }
           }
           if (mode !== "url") {
-            // R19-H1: Shared URL+credential anchor was early-masked with `urlSafeMask` to keep
-            // Step 2 scheme boundaries intact; upgrade that intermediate form in Step 3.
             if (urlSafeMask && urlSafeMask !== masked) {
               redactionMap.set(urlSafeMask, masked);
             }
@@ -1874,9 +1924,11 @@ export function sanitizeDiagnosticsForYaml(
   } catch {
     // Keep extraRedactions/extraSecrets if candidate YAML cannot be parsed cleanly.
   }
-  // 1) Replace complete known YAML URLs (classified as mode === "url") first without letting
-  //    URL-shaped credentials like `secret: "https://"` alter URL scheme boundaries.
-  const knownUrlsMasked = sanitizeTextWithRedactions(message, urlOnlyRedactions);
+  // 1) Replace complete known YAML URLs first while preserving `https://` scheme recognition even
+  //    when multiple known URLs overlap (R20-H1), so Step 2 still masks extended query parameters.
+  const knownUrlsMasked = applyBoundedIntervalRedactions(message, urlOnlyRedactions, {
+    mergedPlaceholder: "https://••••",
+  });
   // 2) Mask any remaining non-verbatim URLs before arbitrary credential substitution runs.
   const urlMasked = knownUrlsMasked.replace(/https?:\/\/[^\s"'<>\\]+/gi, (rawUrl) => {
     let core = rawUrl;
@@ -2042,9 +2094,9 @@ function buildRedactionPlan(
 }
 
 /**
- * R19-H2: Compute Pass-2 reconciled base redactions & per-scalar Pass-2 outputs using strongest-mode
- * precedence so an allowlisted URL scalar sharing text with a `secret:` scalar is reconciled to
- * `••••••••` and unmasked scheduled scalars are never skipped by Pass 3.
+ * R19-H2 & R20-H2: Compute Pass-2 reconciled base redactions & per-scalar Pass-2 outputs using
+ * strongest-mode precedence, then publish reconciled partial masks (e.g. `alice:pw -> ••••••••:••••`)
+ * back into `redactedValues` before Pass 3 so static, live, chain, and rule mutators stay identical.
  */
 function buildReconciledPass2State(
   plan: RedactionPlan,
@@ -2087,6 +2139,33 @@ function buildReconciledPass2State(
     }
   }
 
+  // R20-H2: Deterministically reconcile partial Pass-2 replacements (such as `alice:••••` or
+  // `bob:••••` when `alice`/`bob` is also a secret) and publish them into `redactedValues`.
+  if (redactedValues.size > 1) {
+    const maxRounds = Math.min(redactedValues.size + 1, 8);
+    for (let round = 0; round < maxRounds; round += 1) {
+      let changed = false;
+      for (const [orig, curMasked] of [...redactedValues.entries()]) {
+        if (!curMasked || curMasked === "••••••••") continue;
+        redactedValues.delete(orig);
+        let candidate = curMasked;
+        if (candidate.endsWith(":••••")) {
+          const userPart = candidate.slice(0, -5);
+          const exactUser = redactedValues.get(userPart);
+          if (exactUser !== undefined && exactUser !== userPart) {
+            candidate = `${exactUser}:••••`;
+          }
+        }
+        const nextMasked = reconcileReconstructedText(candidate, redactedValues);
+        redactedValues.set(orig, nextMasked);
+        if (nextMasked !== curMasked) {
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
   const scalarPass2Values = new Map<Scalar, string>();
   const fullyRedactedScalars = new Set<Scalar>();
   for (const [scalar, mode] of plan.scalars.entries()) {
@@ -2102,9 +2181,7 @@ function buildReconciledPass2State(
     const finalPass2 =
       reconciled === "••••••••"
         ? reconciled
-        : applyBoundedIntervalRedactions(reconciled, redactedValues, {
-            skipPureBulletKeys: true,
-          });
+        : reconcileReconstructedText(reconciled, redactedValues);
     if (finalPass2 !== original) {
       scalarPass2Values.set(scalar, finalPass2);
     }

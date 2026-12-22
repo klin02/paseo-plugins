@@ -1727,3 +1727,142 @@ rules:
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("R20-H2 & R20-H3: reconciled colon credentials and pathless placeholder collisions stay aligned across getStateRpc, live projections, preview, and saveRulesRpc", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-clash-r20-"));
+  const configPath = join(dir, "config.yaml");
+  const mihomoBin = join(dir, "ok-mihomo");
+  await writeFile(mihomoBin, "#!/usr/bin/env sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
+
+  const ctrl = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "PUT" && url.startsWith("/configs")) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url === "/version") {
+      res.end(JSON.stringify({ version: "1.19.0", meta: true }));
+    } else if (url === "/configs") {
+      res.end(JSON.stringify({ mode: "rule", "mixed-port": 7890, "allow-lan": false }));
+    } else if (url === "/proxies") {
+      res.end(
+        JSON.stringify({
+          proxies: {
+            "alice:pw": { type: "Socks5", alive: true, history: [{ delay: 20 }] },
+            "abcd.yaml": { type: "Socks5", alive: true, history: [{ delay: 30 }] },
+            G1: {
+              type: "Selector",
+              alive: true,
+              now: "alice:pw",
+              all: ["alice:pw", "abcd.yaml"],
+            },
+          },
+        }),
+      );
+    } else if (url === "/providers/proxies") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/providers/rules") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/rules") {
+      res.end(JSON.stringify({ rules: [] }));
+    } else {
+      res.end(JSON.stringify({}));
+    }
+  });
+
+  await new Promise<void>((resolve) => ctrl.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ctrl.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const yaml = `mixed-port: 7890
+mode: rule
+external-controller: 127.0.0.1:${port}
+secret: alice
+authentication:
+  - "alice:pw"
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: abcd
+  - name: P2
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+    password: "••••••••.yaml"
+  - name: alice:pw
+    type: socks5
+    server: 198.51.100.3
+    port: 1082
+  - name: abcd.yaml
+    type: socks5
+    server: 198.51.100.4
+    port: 1083
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: alice:pw
+proxy-groups:
+  - name: G1
+    type: select
+    proxies:
+      - alice:pw
+      - abcd.yaml
+rules:
+  - DOMAIN,one.example,alice:pw
+  - MATCH,abcd.yaml
+`;
+    await writeFile(configPath, yaml, { encoding: "utf8", mode: 0o600 });
+
+    const harness = createHarness(async () => ({
+      status: "ready",
+      revision: "r1",
+      values: { configPath, controllerUrl: "", secret: "", mihomoBinary: mihomoBin },
+    }));
+
+    const state = await harness.invoke<{
+      resolved: { revision: string };
+      groups: Array<{
+        live: { now: string | null; all: Array<{ name: string; masked: boolean }> } | null;
+      }>;
+      chains: Array<{ boundProxy: string; hops: Array<{ name: string; alive: boolean | null }> }>;
+      rules: Array<{ raw: string; editable: boolean }>;
+    }>(getStateRpc, {});
+
+    const serialized = JSON.stringify(state);
+    assert.ok(!serialized.includes("alice"));
+    assert.ok(!serialized.includes("abcd.yaml"));
+    assert.ok(!serialized.includes("••••••••.yaml"));
+    assert.equal(state.chains[0].boundProxy, "••••••••:••••");
+    assert.equal(state.groups[0].live?.now, "••••••••:••••");
+    assert.deepEqual(
+      state.groups[0].live?.all.map((m) => m.name),
+      ["••••••••:••••", "••••••••"],
+    );
+    assert.equal(state.rules[0].raw, "DOMAIN,one.example,••••••••:••••");
+    assert.equal(state.rules[1].raw, "MATCH,••••••••");
+
+    const preview = await harness.invoke<{ yaml: string }>(getRawYamlRpc, {});
+    assert.ok(!preview.yaml.includes("alice"));
+    assert.ok(!preview.yaml.includes("abcd.yaml"));
+    assert.ok(!preview.yaml.includes("••••••••.yaml"));
+
+    await harness.invoke(saveRulesRpc, {
+      revision: state.resolved.revision,
+      rules: [state.rules[0].raw, "DOMAIN,two.example,DIRECT", state.rules[1].raw],
+      sourceIndices: [0, null, 1],
+    });
+    const afterDisk = await readFile(configPath, "utf8");
+    assert.ok(afterDisk.includes("- DOMAIN,one.example,alice:pw"));
+    assert.ok(afterDisk.includes("- MATCH,abcd.yaml"));
+  } finally {
+    ctrl.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

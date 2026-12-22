@@ -2569,6 +2569,142 @@ rules:
   assert.ok(denseMs < 3000, `expected bounded-memory dense overlap sanitization, took ${denseMs}ms`);
 });
 
+test("R20-H1, R20-H2, R20-H3 & R20-M1: overlapping diagnostic URLs, reconciled colon credentials in canonical map, pathless placeholder collisions, and non-aliased URL+secret promotion", () => {
+  // R20-H1: overlapping known provider URLs preserve scheme recognition for extended query tokens in both orders
+  const makeOverlapUrlYaml = (reverseOrder: boolean) => {
+    const provs = reverseOrder
+      ? `  p2:
+    type: http
+    url: https://example.org/private/team
+  p1:
+    type: http
+    url: https://example.org/private`
+      : `  p1:
+    type: http
+    url: https://example.org/private
+  p2:
+    type: http
+    url: https://example.org/private/team`;
+    return `mixed-port: 7890
+proxy-providers:
+${provs}
+rules:
+  - MATCH,DIRECT
+`;
+  };
+  for (const rev of [false, true]) {
+    const diag = sanitizeDiagnosticsForYaml(
+      'level=error msg="fetch failed: https://example.org/private/team?token=UNLISTED_R20"',
+      makeOverlapUrlYaml(rev),
+    );
+    assert.ok(!diag.includes("UNLISTED_R20"));
+    assert.ok(!diag.includes("private"));
+    assert.ok(!diag.includes("team"));
+  }
+
+  // R20-M1: same spaced URL declared independently under `url:` and `secret:` (no alias) still upgrades to full mask
+  const nonAliasedSpacedUrlYaml = `mixed-port: 7890
+secret: "https://example.org/sub/private folder?token=R20_NO_ALIAS"
+proxy-providers:
+  p:
+    type: http
+    url: "https://example.org/sub/private folder?token=R20_NO_ALIAS"
+rules:
+  - MATCH,DIRECT
+`;
+  const noAliasDiag = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed: https://example.org/sub/private folder?token=R20_NO_ALIAS and https://other.example/sub?token=OTHER_R20"',
+    nonAliasedSpacedUrlYaml,
+  );
+  assert.ok(!noAliasDiag.includes("R20_NO_ALIAS"));
+  assert.ok(!noAliasDiag.includes("OTHER_R20"));
+  assert.ok(!noAliasDiag.includes("private folder"));
+  assert.ok(!noAliasDiag.includes("example.org"));
+
+  // R20-H2: reconciled colon credentials (`alice:pw` and 3-char `bob:pw`) are published in canonical map for proxies, rules, chains, and previews
+  const colonReconcileYaml = `mixed-port: 7890
+secret: alice
+authentication:
+  - "alice:pw"
+  - "bob:pw2"
+proxies:
+  - name: alice:pw
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: bob
+  - name: bob:pw2
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: alice:pw
+rules:
+  - MATCH,alice:pw
+`;
+  const colonSummary = parseConfigSummary(colonReconcileYaml);
+  const colonPreview = maskYamlSecrets(colonReconcileYaml);
+  assert.equal(colonSummary.proxies[0].name, "••••••••:••••");
+  assert.equal(colonSummary.proxies[1].name, "••••••••:••••");
+  assert.equal(colonSummary.listeners[0].proxy, "••••••••:••••");
+  assert.equal(colonSummary.rules[0].raw, "MATCH,••••••••:••••");
+  assert.equal(colonSummary.rules[0].editable, false);
+  assert.ok(!colonPreview.includes("alice"));
+  assert.ok(!colonPreview.includes("bob"));
+  const colonChains = buildChainSummaries(colonSummary, { "alice:pw": { alive: true } });
+  assert.equal(colonChains[0].boundProxy, "••••••••:••••");
+  assert.equal(colonChains[0].hops[1].name, "••••••••:••••");
+  const colonReordered = mutateRules(
+    colonReconcileYaml,
+    ["DOMAIN,example.com,DIRECT", colonSummary.rules[0].raw],
+    [null, 0],
+  );
+  assert.ok(colonReordered.includes("- MATCH,alice:pw"));
+
+  // R20-H3: placeholder collision (`••••••••.yaml`) WITHOUT any provider path still reconciles entity names and rules
+  const pathlessCollisionYaml = `mixed-port: 7890
+secret: abcd
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: "••••••••.yaml"
+  - name: abcd.yaml
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: abcd.yaml
+rules:
+  - MATCH,abcd.yaml
+`;
+  const pathlessSummary = parseConfigSummary(pathlessCollisionYaml);
+  const pathlessPreview = maskYamlSecrets(pathlessCollisionYaml);
+  assert.equal(pathlessSummary.proxies[1].name, "••••••••");
+  assert.equal(pathlessSummary.listeners[0].proxy, "••••••••");
+  assert.equal(pathlessSummary.rules[0].raw, "MATCH,••••••••");
+  assert.equal(pathlessSummary.rules[0].editable, false);
+  assert.ok(!pathlessPreview.includes("••••••••.yaml"));
+  assert.ok(!pathlessPreview.includes("abcd.yaml"));
+  const pathlessChains = buildChainSummaries(pathlessSummary, { "abcd.yaml": { alive: true } });
+  assert.equal(pathlessChains[0].boundProxy, "••••••••");
+  const pathlessReordered = mutateRules(
+    pathlessCollisionYaml,
+    ["DOMAIN,example.com,DIRECT", pathlessSummary.rules[0].raw],
+    [null, 0],
+  );
+  assert.ok(pathlessReordered.includes("- MATCH,abcd.yaml"));
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890
