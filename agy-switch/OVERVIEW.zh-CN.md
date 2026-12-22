@@ -17,4 +17,6 @@ Antigravity 极简切号是一款轻量级 Paseo 插件，用于在侧边栏底�
 - 共享会话目录：所有账号共用原有 `~/.gemini/antigravity-cli` 目录；插件不隔离 `$HOME`，不修改 Paseo 内置 provider，不提供后台定时轮询、闲置账号探测或自动切号。
 - 缓存策略：额度采用按需查询与 5 分钟缓存，支持随时手动刷新；切号后自动清空旧缓存。
 
-本版本基于 yantaolu/paseo-agy-switch 0.1.1 修改，启动时读取 Antigravity CLI 的代理配置，切号前通过 Linux `/proc` 核对进程归属。
+本版本基于 yantaolu/paseo-agy-switch 0.1.1 修改，切号前通过 Linux `/proc` 核对进程归属。
+
+在「设置 → 插件 → Antigravity 极简切号 → 齿轮」可填写守护进程本机混合代理端口。仅影响之后的额度查询和新增账号登录。留空或清空保存时，优先读取 Antigravity CLI 的 provider 代理环境变量，同名变量以 provider 中的大写值优先，同时覆盖进程中的大小写两种写法；两者都未配置时继承进程环境。配置文件损坏或无权读取时停止本次调用。对话使用 CLI 插件单独的设置。

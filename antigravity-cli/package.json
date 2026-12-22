@@ -1,0 +1,48 @@
+{
+  "name": "@klin02/paseo-antigravity-cli",
+  "version": "0.13.1-klin.1",
+  "files": [
+    "README.md",
+    "OVERVIEW.md",
+    "paseo-plugin.json",
+    "icon.svg",
+    "icon.png",
+    "index.server.ts",
+    "index.client.tsx",
+    "server/",
+    "client/",
+    "shared/",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --import ./checks/ts-loader.mjs --test checks/*.test.mts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  },
+  "description": "Antigravity CLI (agy) as a Paseo provider: streaming turns, tool rows with diffs, images, structured output, skills and slash commands, question cards for ask_question, conversation import, opt-in MCP sharing, and multiple accounts with per-account usage quota.",
+  "license": "MIT",
+  "author": "lefos13",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/klin02/paseo-plugins.git",
+    "directory": "antigravity-cli"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "antigravity",
+    "agy",
+    "gemini",
+    "provider"
+  ],
+  "private": true
+}

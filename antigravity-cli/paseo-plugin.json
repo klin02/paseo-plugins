@@ -1,0 +1,9 @@
+{
+  "id": "antigravity-cli",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  },
+  "name": "Antigravity CLI",
+  "description": "Run agy with optional per-host proxy settings and multiple accounts.",
+  "icon": "icon.png"
+}

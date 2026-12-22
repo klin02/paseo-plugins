@@ -11,6 +11,7 @@ Each directory contains a Paseo plugin, its installation requirements, and its s
 | [PDF reader](./pdf-panel) | Preserve reading position when a PDF changes | `github:klin02/paseo-plugins:pdf-panel` |
 | [Android PDF and Markdown preview](./android-pdf-md-preview) | Native document preview for Paseo 0.15.x | `github:klin02/paseo-plugins:android-pdf-md-preview` |
 | [Antigravity accounts](./agy-auth) | Manage saved Antigravity CLI accounts | `github:klin02/paseo-plugins:agy-auth` |
+| [Antigravity CLI](./antigravity-cli) | Run agy with optional host proxy settings | `github:klin02/paseo-plugins:antigravity-cli` |
 | [Antigravity Switch](./agy-switch) | Switch local agy logins and resume idle Default sessions | `github:klin02/paseo-plugins:agy-switch` |
 | [Antigravity usage](./antigravity-usage) | Report Antigravity quota | `github:klin02/paseo-plugins:antigravity-usage` |
 | [Copilot quota](./copilot-usage) | Report GitHub Copilot quota | `github:klin02/paseo-plugins:copilot-usage` |
@@ -28,7 +29,7 @@ paseo plugin install github:klin02/paseo-plugins:web-gpt-notifier
 
 Check the plugin's manifest and documentation for its supported Paseo versions and external tools. File Bridge runs on both the Windows daemon and the Linux coordinator. Use `paseo plugin update <id>` for a later Git revision.
 
-`agy-auth` is a front end for the separate `agy-auth` executable. The [Switch fork](./agy-switch/README.md) uses the official `agy` CLI and its own snapshots. Choose one account manager. Neither installs the Antigravity CLI provider. KXYAI reads Switch’s cached reset boundary for weekly Gemini estimates.
+`agy-auth` is a front end for the separate `agy-auth` executable. The [Switch fork](./agy-switch/README.md) uses the official `agy` CLI and its own snapshots. Choose one account manager. Install the CLI provider separately. Antigravity CLI and Switch each have a proxy port field in **Settings → Plugins → ⚙**. Set the same mixed port in both to share an exit, or leave both empty to inherit the environment. KXYAI reads Switch’s cached reset boundary for weekly Gemini estimates.
 
 ## Develop
 

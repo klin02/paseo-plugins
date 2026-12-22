@@ -1,5 +1,5 @@
 // Modified from yantaolu/paseo-agy-switch 0.1.1 for session-aware switching. See README.md.
-import "./server/provider-proxy";
+import { registerProxy } from "./server/provider-proxy";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   cancelAddAccountRpc,
@@ -15,6 +15,7 @@ import { SwitcherService } from "./server/service";
 import { createAntigravityUsageSource } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
+  registerProxy(server);
   const service = new SwitcherService();
 
   server.handle(getStateRpc, async (input) => service.getState(input));

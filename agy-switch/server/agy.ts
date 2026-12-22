@@ -1,3 +1,4 @@
+import { agyEnv } from "./provider-proxy";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -202,12 +203,13 @@ export function hasGeminiQuota(snapshot: UsageSnapshot): boolean {
 }
 
 /** 执行单次本地官方 `agy usage --json` 查询 */
-function runSingleAgyUsage(agyBinary: string, timeoutMs: number): Promise<UsageSnapshot> {
+async function runSingleAgyUsage(agyBinary: string, timeoutMs: number): Promise<UsageSnapshot> {
+  const env = await agyEnv();
   return new Promise((resolve) => {
     const child = spawn(agyBinary, ["usage", "--json"], {
       cwd: os.tmpdir(),
       env: {
-        ...process.env,
+        ...env,
         // 禁止在后台查询时弹出浏览器或触发 CLI 自动更新
         BROWSER: "/usr/bin/false",
         AGY_CLI_DISABLE_AUTO_UPDATE: "1",

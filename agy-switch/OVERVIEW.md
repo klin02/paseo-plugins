@@ -17,4 +17,6 @@ The plugin mounts a single compact quota bar in Paseo's sidebar footer styled to
 - Shared session directory: all accounts share the existing `~/.gemini/antigravity-cli` directory; the plugin does not isolate `HOME`, modify Paseo's built-in provider, poll idle accounts in the background, or auto-switch accounts.
 - Quota cache: quota is fetched on demand with a 5-minute cache and manual refresh button. Switching accounts clears the cache immediately.
 
-Modified from yantaolu/paseo-agy-switch 0.1.1. This fork also reads the Antigravity CLI provider’s proxy settings at startup and checks Linux process ownership via `/proc` before switching.
+Modified from yantaolu/paseo-agy-switch 0.1.1. This fork checks Linux process ownership via `/proc` before switching.
+
+Settings → Plugins → Antigravity Switch accepts a local mixed proxy port for future quota and login commands. Leave it blank to use the Antigravity CLI provider’s proxy environment, then the daemon environment. Conversations use the separate CLI plugin setting.

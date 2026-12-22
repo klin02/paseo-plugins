@@ -1,3 +1,4 @@
+import { agyEnv } from "./provider-proxy";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -153,6 +154,7 @@ export class SignInManager {
       await this.cleanupSession(existingId);
     }
 
+    const env = await agyEnv();
     const loginId = randomUUID();
     const tmpHome = path.join(this.tempRootDir, loginId);
     const cliDir = path.join(tmpHome, ".gemini", "antigravity-cli");
@@ -166,7 +168,7 @@ export class SignInManager {
       {
         cwd: tmpHome,
         env: {
-          ...process.env,
+          ...env,
           HOME: tmpHome,
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
           SSH_CONNECTION: process.env.SSH_CONNECTION || FAKE_SSH_CONNECTION,
