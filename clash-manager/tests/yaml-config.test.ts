@@ -2270,6 +2270,142 @@ rules:
   );
 });
 
+test("R18-H1, R18-H2, R18-H3 & R18-M1: URLs with spaces in diagnostics, overlapping multi-segment path credentials, canonical nested derived paths, and linear path scaling", () => {
+  // R18-H1: complete known URL containing internal spaces is masked verbatim before generic URL regex stops at the space
+  const spacedUrlYaml = `mixed-port: 7890
+proxy-providers:
+  bad:
+    type: http
+    url: https
+  spaced:
+    type: http
+    url: "https://example.org/sub/private folder?token=R18_SENTINEL"
+rules:
+  - MATCH,DIRECT
+`;
+  const spacedDiag = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed: https://example.org/sub/private folder?token=R18_SENTINEL and https://example.org/other?token=OTHER_R18"',
+    spacedUrlYaml,
+  );
+  assert.ok(!spacedDiag.includes("R18_SENTINEL"));
+  assert.ok(!spacedDiag.includes("OTHER_R18"));
+  assert.ok(!spacedDiag.includes("private folder"));
+  assert.ok(!spacedDiag.includes("https"));
+
+  // R18-H2: overlapping multi-segment credentials (and overlapping multi+single segment credentials) mask combined coverage
+  const overlapPathYaml = `mixed-port: 7890
+secret: ./providers
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: providers/team/R18_PRIVATE.yaml
+  - name: P2
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+    password: team_R18_SUFFIX
+proxy-providers:
+  p1:
+    type: file
+    path: ./providers/team/R18_PRIVATE.yaml
+  p2:
+    type: file
+    path: ./providers/team_R18_SUFFIX.yaml
+rules:
+  - MATCH,DIRECT
+`;
+  const overlapSummary = parseConfigSummary(overlapPathYaml);
+  assert.equal(overlapSummary.providers[0].path, "••••••••");
+  assert.ok(!overlapSummary.providers[0].path.includes("R18_PRIVATE"));
+  assert.ok(!overlapSummary.providers[1].path.includes("R18_SUFFIX"));
+  const overlapPreview = maskYamlSecrets(overlapPathYaml);
+  assert.ok(!overlapPreview.includes("R18_PRIVATE"));
+  assert.ok(!overlapPreview.includes("R18_SUFFIX"));
+
+  // R18-H3: nested derived path mappings converge to one canonical identity regardless of provider order
+  const makeNestedDerivedYaml = (reverseOrder: boolean) => {
+    const provBlock = reverseOrder
+      ? `  p2:
+    type: file
+    path: abc.yaml.bak/abc.yaml
+  p1:
+    type: file
+    path: abc.yaml`
+      : `  p1:
+    type: file
+    path: abc.yaml
+  p2:
+    type: file
+    path: abc.yaml.bak/abc.yaml`;
+    return `mixed-port: 7890
+secret: abc
+proxy-providers:
+${provBlock}
+proxies:
+  - name: abc.yaml.bak/abc.yaml
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: abc.yaml.bak/abc.yaml
+rules:
+  - MATCH,abc.yaml.bak/abc.yaml
+`;
+  };
+  const expectedNestedMask = "••••••••.yaml.bak/••••••••.yaml";
+  for (const reversed of [false, true]) {
+    const yaml = makeNestedDerivedYaml(reversed);
+    const summary = parseConfigSummary(yaml);
+    const preview = maskYamlSecrets(yaml);
+    assert.equal(summary.proxies[0].name, expectedNestedMask);
+    assert.equal(summary.listeners[0].proxy, expectedNestedMask);
+    assert.equal(summary.rules[0].raw, `MATCH,${expectedNestedMask}`);
+    assert.equal(summary.rules[0].editable, false);
+    assert.ok(preview.includes(`path: ${expectedNestedMask}`));
+    assert.ok(preview.includes(`- MATCH,${expectedNestedMask}`));
+    assert.ok(!preview.includes("abc.yaml"));
+
+    const chains = buildChainSummaries(summary, {
+      "abc.yaml.bak/abc.yaml": { alive: true },
+    });
+    assert.equal(chains[0].boundProxy, expectedNestedMask);
+    assert.equal(chains[0].hops[1].name, expectedNestedMask);
+    assert.equal(chains[0].hops[1].alive, true);
+
+    // mutateRules round-trip using the displayed rule string restores the original disk rule cleanly
+    const reordered = mutateRules(
+      yaml,
+      ["DOMAIN,example.com,DIRECT", summary.rules[0].raw],
+      [null, 0],
+    );
+    assert.ok(reordered.includes("- MATCH,abc.yaml.bak/abc.yaml"));
+    assert.ok(!reordered.includes(expectedNestedMask));
+  }
+
+  // R18-M1: many-segment unmatched path scales linearly without cubic segment-span copying
+  const deepPath = `./${Array.from({ length: 1500 }, (_, i) => `seg${i}`).join("/")}/end.yaml`;
+  const deepYaml = `mixed-port: 7890
+secret: s3cr3t
+proxy-providers:
+  deep:
+    type: file
+    path: ${deepPath}
+rules:
+  - MATCH,DIRECT
+`;
+  const started = Date.now();
+  const deepSummary = parseConfigSummary(deepYaml);
+  const elapsedMs = Date.now() - started;
+  assert.equal(deepSummary.providers[0].path, deepPath);
+  assert.ok(elapsedMs < 2000, `expected linear path sanitization, took ${elapsedMs}ms`);
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890

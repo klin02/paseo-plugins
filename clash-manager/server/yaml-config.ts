@@ -1576,112 +1576,139 @@ function isProtectedProviderRef(
 }
 
 /**
- * R13-H3, R14-H3, R15-H2, R16-H2 & R17-H2: Sanitize provider and rule-provider cache paths across
- * every filename shape emitted by `generateSafeProviderPath()` by preserving exact whole-path and
- * segment-aligned multi-segment redaction matches before decomposing individual filename segments,
- * classifying original segments BEFORE generic substring replacement, and giving exact pre-counter
- * stem matches precedence over prefix+hash decomposition.
+ * R13-H3, R14-H3, R15-H2, R16-H2, R17-H2, R18-H2 & R18-M1: Sanitize provider and rule-provider
+ * cache paths across every filename shape emitted by `generateSafeProviderPath()`.
+ * Collects structural filename/stem intervals and generic credential/multi-segment intervals
+ * against the UNTOUCHED original path in linear time (O(K * L)), merges all overlapping intervals
+ * into their combined coverage, and reconstructs the path in a single pass.
  */
 export function sanitizeProviderPath(
   pathVal: string,
   redactedValues: ReadonlyMap<string, string>,
 ): string {
   if (!pathVal || redactedValues.size === 0) return pathVal;
-  // R17-H2: Check exact whole-path match before decomposing into segments or stems.
+  // R17-H2: Preserve exact whole-path redaction matches before decomposing segments/stems.
   const exactWhole = redactedValues.get(pathVal);
   if (exactWhole !== undefined) return exactWhole;
-  const redactBaseSlug = (slug: string): string => {
-    const exact = redactedValues.get(slug);
-    if (exact !== undefined) return exact;
-    const hashMatch = /^(.+)-([0-9a-f]{8})$/i.exec(slug);
-    if (hashMatch) {
-      const prefixMasked =
-        redactedValues.get(hashMatch[1]) ??
-        sanitizeTextWithRedactions(hashMatch[1], redactedValues);
-      const hashMasked = sanitizeTextWithRedactions(hashMatch[2], redactedValues);
-      if (prefixMasked !== hashMatch[1] || hashMasked !== hashMatch[2]) {
-        return `${prefixMasked}-${hashMasked}`;
+
+  interface SpanMask {
+    start: number;
+    end: number;
+    replacement: string;
+  }
+  const intervals: SpanMask[] = [];
+
+  // 1) Structural single-segment / filename-stem classification on the untouched path (O(L)).
+  let segStart = 0;
+  for (let i = 0; i <= pathVal.length; i += 1) {
+    const ch = i < pathVal.length ? pathVal[i] : "/";
+    if (ch !== "/" && ch !== "\\") continue;
+    const segEnd = i;
+    if (segEnd > segStart) {
+      const seg = pathVal.slice(segStart, segEnd);
+      const exactSeg = redactedValues.get(seg);
+      if (exactSeg !== undefined) {
+        intervals.push({ start: segStart, end: segEnd, replacement: exactSeg });
+      } else {
+        const dotIdx = seg.lastIndexOf(".");
+        const stem = dotIdx > 0 ? seg.slice(0, dotIdx) : seg;
+        const stemEnd = segStart + stem.length;
+        const exactStem = redactedValues.get(stem);
+        if (exactStem !== undefined) {
+          intervals.push({ start: segStart, end: stemEnd, replacement: exactStem });
+        } else {
+          const counterMatch = /^(.+)-(\d+)$/.exec(stem);
+          const baseSlug = counterMatch ? counterMatch[1] : stem;
+          const baseEnd = segStart + baseSlug.length;
+          // R16-H2: Exact match on complete pre-counter stem takes precedence over prefix+hash split.
+          const exactBase = counterMatch ? redactedValues.get(baseSlug) : undefined;
+          if (exactBase !== undefined) {
+            intervals.push({ start: segStart, end: baseEnd, replacement: exactBase });
+          } else {
+            const hashMatch = /^(.+)-([0-9a-f]{8})$/i.exec(baseSlug);
+            if (hashMatch) {
+              const prefix = hashMatch[1];
+              const hash = hashMatch[2];
+              const prefixMask = redactedValues.get(prefix);
+              if (prefixMask !== undefined) {
+                intervals.push({
+                  start: segStart,
+                  end: segStart + prefix.length,
+                  replacement: prefixMask,
+                });
+              }
+              const hashMask = redactedValues.get(hash);
+              if (hashMask !== undefined) {
+                intervals.push({
+                  start: segStart + prefix.length + 1,
+                  end: baseEnd,
+                  replacement: hashMask,
+                });
+              }
+            }
+          }
+        }
       }
     }
-    return sanitizeTextWithRedactions(slug, redactedValues);
-  };
-  const redactStem = (stem: string): string => {
-    const exact = redactedValues.get(stem);
-    if (exact !== undefined) return exact;
-    const counterMatch = /^(.+)-(\d+)$/.exec(stem);
-    if (counterMatch) {
-      const preCounter = counterMatch[1];
-      const counter = counterMatch[2];
-      // R16-H2: Give an exact match on the complete pre-counter stem precedence over decomposing it.
-      const exactPreCounter = redactedValues.get(preCounter);
-      if (exactPreCounter !== undefined) {
-        return `${exactPreCounter}-${counter}`;
-      }
-      const nextPreCounter = redactBaseSlug(preCounter);
-      if (nextPreCounter !== preCounter) {
-        return `${nextPreCounter}-${counter}`;
-      }
-    }
-    return redactBaseSlug(stem);
-  };
-  const parts = pathVal.split(/([\\/])/);
-  // Check exact multi-segment runs at segment boundaries (longest first) without eating separators
-  // into adjacent filename stems.
-  const covered = new Set<number>();
-  for (let start = 0; start < parts.length; start += 2) {
-    if (covered.has(start) || !parts[start]) continue;
-    let matchedEnd = -1;
-    let matchedMask = "";
-    for (let end = parts.length - 1; end > start; end -= 2) {
-      const span = parts.slice(start, end + 1).join("");
-      const hit = redactedValues.get(span);
-      if (hit !== undefined) {
-        matchedEnd = end;
-        matchedMask = hit;
-        break;
-      }
-    }
-    if (matchedEnd !== -1) {
-      parts[start] = matchedMask;
-      for (let k = start + 1; k <= matchedEnd; k += 1) {
-        parts[k] = "";
-        covered.add(k);
-      }
-      covered.add(start);
+    segStart = i + 1;
+  }
+
+  // 2) Generic substring & multi-segment matches against the untouched path (O(K * L)).
+  for (const [key, masked] of redactedValues.entries()) {
+    if (!key) continue;
+    if (key.length < 4 && !key.includes("/") && !key.includes("\\")) continue;
+    let pos = 0;
+    while (pos <= pathVal.length - key.length) {
+      const idx = pathVal.indexOf(key, pos);
+      if (idx === -1) break;
+      intervals.push({ start: idx, end: idx + key.length, replacement: masked });
+      pos = idx + 1;
     }
   }
-  for (let i = 0; i < parts.length; i += 2) {
-    if (covered.has(i)) continue;
-    const seg = parts[i];
-    if (!seg) continue;
-    const exact = redactedValues.get(seg);
-    if (exact !== undefined) {
-      parts[i] = exact;
+
+  if (intervals.length === 0) return pathVal;
+
+  // 3) Sort by start asc, end desc and merge overlapping intervals into their combined coverage.
+  intervals.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: SpanMask[] = [];
+  for (const span of intervals) {
+    const prev = merged[merged.length - 1];
+    if (!prev || span.start >= prev.end) {
+      merged.push({ ...span });
       continue;
     }
-    const dotIdx = seg.lastIndexOf(".");
-    if (dotIdx > 0) {
-      const stem = seg.slice(0, dotIdx);
-      const ext = seg.slice(dotIdx);
-      const nextStem = redactStem(stem);
-      if (nextStem !== stem) {
-        parts[i] = `${nextStem}${ext}`;
-      }
-    } else {
-      const nextSeg = redactStem(seg);
-      if (nextSeg !== seg) {
-        parts[i] = nextSeg;
-      }
+    if (
+      span.start === prev.start &&
+      span.end === prev.end &&
+      span.replacement === prev.replacement
+    ) {
+      continue;
     }
+    if (span.end <= prev.end && prev.replacement === "••••••••") {
+      continue;
+    }
+    prev.end = Math.max(prev.end, span.end);
+    prev.replacement = "••••••••";
   }
-  return sanitizeTextWithRedactions(parts.join(""), redactedValues);
+
+  // 4) Reconstruct masked path in a single pass.
+  let out = "";
+  let cursor = 0;
+  for (const span of merged) {
+    if (span.start > cursor) out += pathVal.slice(cursor, span.start);
+    out += span.replacement;
+    cursor = span.end;
+  }
+  if (cursor < pathVal.length) out += pathVal.slice(cursor);
+  return out;
 }
 
 function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolean {
-  if (!original || /\s/.test(original) || !/^https?:\/\//i.test(original)) return false;
+  const trimmed = original.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
   if (!/^https?:\/\//i.test(masked) || /\s/.test(masked)) return false;
   try {
-    const parsed = new URL(original);
+    const parsed = new URL(trimmed);
     return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.host);
   } catch {
     return false;
@@ -1689,10 +1716,11 @@ function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolea
 }
 
 /**
- * R13-H4, R14-H4, R15-H1, R16-H1 & R17-H1: Sanitize subprocess validator (`mihomo -t`)
+ * R13-H4, R14-H4, R15-H1, R16-H1, R17-H1 & R18-H1: Sanitize subprocess validator (`mihomo -t`)
  * stdout/stderr by:
  * 1) applying ONLY entries originally classified as `mode === "url"` that are ALSO valid, complete
- *    HTTP(S) URLs whose masked output preserves the HTTP(S) scheme (excluding both URL-shaped
+ *    HTTP(S) URLs whose masked output preserves the HTTP(S) scheme (including complete URLs with
+ *    internal whitespace such as `/sub/private folder?token=...`, while excluding URL-shaped
  *    credentials like `secret: "https://"` and incomplete URL values like `url: https`),
  * 2) masking any remaining URLs with balanced-parenthesis boundary detection BEFORE arbitrary
  *    credential or incomplete-URL replacements can break `https://` scheme recognition, and
@@ -1730,6 +1758,10 @@ export function sanitizeDiagnosticsForYaml(
         redactionMap.set(original, masked);
         if (mode === "url" && isCompleteHttpUrlForEarlyMask(original, masked)) {
           urlOnlyRedactions.set(original, masked);
+          const trimmed = original.trim();
+          if (trimmed !== original && trimmed !== masked) {
+            urlOnlyRedactions.set(trimmed, masked);
+          }
         } else {
           explicitSecrets.push(original);
         }
@@ -1899,9 +1931,10 @@ function buildRedactionPlan(
 }
 
 /**
- * Non-mutating helper (R8-H1 & R17-H3) to compute the exact original->masked map—including
- * structural path/rule-derived mappings—for sanitizing public error diagnostics, rule round-trip
- * restoration, and placeholder-collision checks without mutating an editable AST.
+ * Non-mutating helper (R8-H1, R17-H3 & R18-H3) to compute the exact canonical original->masked
+ * map—sharing the identical fixpoint derivation used by `applyTwoPassRedaction()`—for sanitizing
+ * public error diagnostics, rule round-trip restoration, and placeholder-collision checks without
+ * mutating an editable AST.
  */
 function computeRedactionMap(
   doc: Document.Parsed,
@@ -1931,40 +1964,11 @@ function computeRedactionMap(
       }
     }
   }
-  if (redactedValues.size > 0) {
-    const derivedByScalar = new Map<Scalar, string>();
-    const derivedPathRedactions = new Map<string, string>();
-    for (const scalar of referenceTargets.pathScalars) {
-      if (plan.scalars.has(scalar) || scalar.value == null) continue;
-      const orig = derivedByScalar.get(scalar) ?? String(scalar.value);
-      const next = sanitizeProviderPath(orig, redactedValues);
-      if (next !== orig) {
-        derivedByScalar.set(scalar, next);
-        if (!redactedValues.has(orig) && !derivedPathRedactions.has(orig)) {
-          derivedPathRedactions.set(orig, next);
-        }
-      }
-    }
-    for (const [orig, masked] of derivedPathRedactions.entries()) {
-      if (!redactedValues.has(orig)) redactedValues.set(orig, masked);
-    }
-
-    const derivedRuleRedactions = new Map<string, string>();
-    for (const scalar of referenceTargets.ruleScalars) {
-      if (plan.scalars.has(scalar) || scalar.value == null) continue;
-      const orig = derivedByScalar.get(scalar) ?? String(scalar.value);
-      const next = redactRuleStringByEntities(orig, redactedValues).text;
-      if (next !== orig) {
-        derivedByScalar.set(scalar, next);
-        if (!redactedValues.has(orig) && !derivedRuleRedactions.has(orig)) {
-          derivedRuleRedactions.set(orig, next);
-        }
-      }
-    }
-    for (const [orig, masked] of derivedRuleRedactions.entries()) {
-      if (!redactedValues.has(orig)) redactedValues.set(orig, masked);
-    }
-  }
+  deriveCanonicalReferenceRedactions(
+    referenceTargets,
+    redactedValues,
+    new Set(plan.scalars.keys()),
+  );
   return redactedValues;
 }
 
@@ -2102,57 +2106,102 @@ function captureReferenceTargets(
   return targets;
 }
 
-function applyReferenceTargetRedactions(
+/**
+ * R16-H3, R17-H3 & R18-H3: Single canonical fixpoint derivation shared by `applyTwoPassRedaction()`
+ * and `computeRedactionMap()`. Stabilizes derived path and rule redactions order-independently
+ * so masked YAML previews, `parseConfigSummary()`, chain/live projections, collision guards, and
+ * `mutateRules()` round-trip restoration always agree on one canonical display identity.
+ */
+function deriveCanonicalReferenceRedactions(
   targets: CapturedReferenceTargets,
   redactedValues: Map<string, string>,
-): void {
-  if (redactedValues.size === 0) return;
-
+  skipScalars?: ReadonlySet<Scalar>,
+): Map<Scalar, string> {
   const pendingScalarUpdates = new Map<Scalar, string>();
-  const applyScalar = (
-    scalar: Scalar,
-    transform: (val: string) => string,
-    derivedCollector?: Map<string, string>,
-  ) => {
-    if (scalar.value == null) return;
+  if (redactedValues.size === 0) return pendingScalarUpdates;
+
+  // 1) Structural path redactions stabilized to a canonical fixpoint (protecting base Pass-2 keys).
+  const baseKeys = new Set<string>(redactedValues.keys());
+  const pathOriginals = new Map<Scalar, string>();
+  for (const scalar of targets.pathScalars) {
+    if (skipScalars?.has(scalar) || scalar.value == null) continue;
+    pathOriginals.set(scalar, String(scalar.value));
+  }
+  const uniquePaths = [...new Set(pathOriginals.values())].filter((orig) => !baseKeys.has(orig));
+  if (uniquePaths.length > 0) {
+    const maxRounds = Math.min(uniquePaths.length + 1, 8);
+    for (let round = 0; round < maxRounds; round += 1) {
+      let changed = false;
+      for (const orig of uniquePaths) {
+        const prev = redactedValues.get(orig) ?? orig;
+        const hadPrev = redactedValues.has(orig);
+        if (hadPrev) redactedValues.delete(orig);
+        const next = sanitizeProviderPath(orig, redactedValues);
+        if (next !== orig) {
+          redactedValues.set(orig, next);
+        }
+        if (next !== prev) {
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+  for (const [scalar, orig] of pathOriginals.entries()) {
+    const canonical = redactedValues.get(orig);
+    if (canonical !== undefined && canonical !== orig) {
+      pendingScalarUpdates.set(scalar, canonical);
+    }
+  }
+
+  // 2) Entity-aware rule redactions stabilized to a canonical fixpoint (protecting base + path keys).
+  const keysAfterPaths = new Set<string>(redactedValues.keys());
+  const ruleOriginals = new Map<Scalar, string>();
+  for (const scalar of targets.ruleScalars) {
+    if (skipScalars?.has(scalar) || scalar.value == null) continue;
     const base = pendingScalarUpdates.get(scalar) ?? String(scalar.value);
-    const next = transform(base);
+    ruleOriginals.set(scalar, base);
+  }
+  const uniqueRules = [...new Set(ruleOriginals.values())].filter(
+    (orig) => !keysAfterPaths.has(orig),
+  );
+  if (uniqueRules.length > 0) {
+    const maxRounds = Math.min(uniqueRules.length + 1, 8);
+    for (let round = 0; round < maxRounds; round += 1) {
+      let changed = false;
+      for (const orig of uniqueRules) {
+        const prev = redactedValues.get(orig) ?? orig;
+        const hadPrev = redactedValues.has(orig);
+        if (hadPrev) redactedValues.delete(orig);
+        const next = redactRuleStringByEntities(orig, redactedValues).text;
+        if (next !== orig) {
+          redactedValues.set(orig, next);
+        }
+        if (next !== prev) {
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+  for (const [scalar, base] of ruleOriginals.entries()) {
+    const canonical = redactedValues.get(base);
+    if (canonical !== undefined && canonical !== base) {
+      pendingScalarUpdates.set(scalar, canonical);
+    }
+  }
+
+  // 3) Entity reference scalars against the finalized canonical redaction map.
+  for (const scalar of targets.entityScalars) {
+    if (skipScalars?.has(scalar) || scalar.value == null) continue;
+    const base = pendingScalarUpdates.get(scalar) ?? String(scalar.value);
+    const next = redactExactOrSubstringToken(base, redactedValues);
     if (next !== base) {
       pendingScalarUpdates.set(scalar, next);
-      if (derivedCollector && !redactedValues.has(base) && !derivedCollector.has(base)) {
-        derivedCollector.set(base, next);
-      }
     }
-  };
-
-  const redactEntity = (val: string) => redactExactOrSubstringToken(val, redactedValues);
-  const redactRule = (val: string) => redactRuleStringByEntities(val, redactedValues).text;
-  const redactPath = (val: string) => sanitizeProviderPath(val, redactedValues);
-
-  // R16-H3 & R17-H3: Run structural path redactions first against original values, then propagate
-  // derived raw->masked mappings into `redactedValues` so independent literal rules, entity refs,
-  // chain summaries, and live projections stay consistent without altering raw topology.
-  const derivedPathRedactions = new Map<string, string>();
-  for (const scalar of targets.pathScalars) {
-    applyScalar(scalar, redactPath, derivedPathRedactions);
-  }
-  for (const [orig, masked] of derivedPathRedactions.entries()) {
-    if (!redactedValues.has(orig)) redactedValues.set(orig, masked);
   }
 
-  const derivedRuleRedactions = new Map<string, string>();
-  for (const scalar of targets.ruleScalars) {
-    applyScalar(scalar, redactRule, derivedRuleRedactions);
-  }
-  for (const [orig, masked] of derivedRuleRedactions.entries()) {
-    if (!redactedValues.has(orig)) redactedValues.set(orig, masked);
-  }
-
-  for (const scalar of targets.entityScalars) applyScalar(scalar, redactEntity);
-
-  for (const [scalar, nextVal] of pendingScalarUpdates.entries()) {
-    scalar.value = nextVal;
-  }
+  return pendingScalarUpdates;
 }
 
 function applyTwoPassRedaction(
@@ -2194,9 +2243,16 @@ function applyTwoPassRedaction(
     }
   }
 
-  // Pass 3 (R11-H1, R11-H2, R13-H1, R13-H2 & R13-H3): apply entity/rule/path redactions to
-  // pre-captured target scalars without re-resolving any keys.
-  applyReferenceTargetRedactions(referenceTargets, redactedValues);
+  // Pass 3 (R11-H1, R11-H2, R13-H1, R13-H2, R13-H3, R17-H3 & R18-H3): derive canonical
+  // path/rule/entity redactions and apply to pre-captured target scalars without re-resolving keys.
+  const pendingScalarUpdates = deriveCanonicalReferenceRedactions(
+    referenceTargets,
+    redactedValues,
+    new Set(plan.scalars.keys()),
+  );
+  for (const [scalar, nextVal] of pendingScalarUpdates.entries()) {
+    scalar.value = nextVal;
+  }
 
   return redactedValues;
 }
