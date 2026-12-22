@@ -1375,3 +1375,123 @@ rules:
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("R17-H3: structurally masked entity identities propagate to live projections, chains, and saveRulesRpc round-trip", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-clash-r17-"));
+  const configPath = join(dir, "config.yaml");
+  const mihomoBin = join(dir, "ok-mihomo");
+  const rawEntity = "./providers/abc-1a2b3c4d-2.yaml";
+  const expectedMask = "./providers/••••••••-••••••••-2.yaml";
+
+  await writeFile(mihomoBin, "#!/usr/bin/env sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
+
+  const ctrl = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "PUT" && url.startsWith("/configs")) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url === "/version") {
+      res.end(JSON.stringify({ version: "1.19.0", meta: true }));
+    } else if (url === "/configs") {
+      res.end(JSON.stringify({ mode: "rule", "mixed-port": 7890, "allow-lan": false }));
+    } else if (url === "/proxies") {
+      res.end(
+        JSON.stringify({
+          proxies: {
+            [rawEntity]: { type: "Socks5", alive: true, history: [{ delay: 42 }] },
+            G1: { type: "Selector", alive: true, now: rawEntity, all: [rawEntity] },
+          },
+        }),
+      );
+    } else if (url === "/providers/proxies") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/providers/rules") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/rules") {
+      res.end(JSON.stringify({ rules: [] }));
+    } else {
+      res.end(JSON.stringify({}));
+    }
+  });
+
+  await new Promise<void>((resolve) => ctrl.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ctrl.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const yaml = `mixed-port: 7890
+mode: rule
+external-controller: 127.0.0.1:${port}
+secret: abc
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: &cache ${rawEntity}
+proxies:
+  - name: *cache
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: 1a2b3c4d
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: ${rawEntity}
+proxy-groups:
+  - name: G1
+    type: select
+    proxies:
+      - ${rawEntity}
+rules:
+  - MATCH,${rawEntity}
+`;
+    await writeFile(configPath, yaml, { encoding: "utf8", mode: 0o600 });
+
+    const harness = createHarness(async () => ({
+      status: "ready",
+      revision: "r1",
+      values: { configPath, controllerUrl: "", secret: "", mihomoBinary: mihomoBin },
+    }));
+
+    const state = await harness.invoke<{
+      resolved: { revision: string };
+      groups: Array<{
+        name: string;
+        live: { now: string | null; all: Array<{ name: string; masked: boolean }> } | null;
+      }>;
+      chains: Array<{ boundProxy: string; hops: Array<{ name: string; alive: boolean | null }> }>;
+      rules: Array<{ raw: string; editable: boolean }>;
+    }>(getStateRpc, {});
+
+    const serialized = JSON.stringify(state);
+    assert.ok(!serialized.includes("abc-"));
+    assert.ok(!serialized.includes("1a2b3c4d"));
+    assert.equal(state.chains[0].boundProxy, expectedMask);
+    assert.equal(state.chains[0].hops[1].name, expectedMask);
+    assert.equal(state.chains[0].hops[1].alive, true);
+    assert.equal(state.groups[0].live?.now, expectedMask);
+    assert.equal(state.groups[0].live?.all[0].name, expectedMask);
+    assert.equal(state.groups[0].live?.all[0].masked, true);
+    assert.equal(state.rules[0].raw, `MATCH,${expectedMask}`);
+    assert.equal(state.rules[0].editable, false);
+
+    // Round-trip saveRulesRpc preserves the original disk rule line
+    await harness.invoke(saveRulesRpc, {
+      revision: state.resolved.revision,
+      rules: ["DOMAIN,example.com,DIRECT", `MATCH,${expectedMask}`],
+      sourceIndices: [null, 0],
+    });
+    const afterDisk = await readFile(configPath, "utf8");
+    assert.ok(afterDisk.includes(`- MATCH,${rawEntity}`));
+    assert.ok(!afterDisk.includes(expectedMask));
+  } finally {
+    ctrl.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

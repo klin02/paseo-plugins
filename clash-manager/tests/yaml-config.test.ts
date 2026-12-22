@@ -2131,6 +2131,145 @@ rules:
   assert.ok(!sharedPathPreview.includes("1a2b3c4d"));
 });
 
+test("R17-H1, R17-H2 & R17-H3: incomplete URL diagnostics, exact whole-path redaction precedence, and structural mask propagation to literal refs/chains/rules", () => {
+  // R17-H1: incomplete URL value (`url: https`) must not disrupt generic URL masking in validator diagnostics
+  const incompleteUrlYaml = `mixed-port: 7890
+proxy-providers:
+  bad:
+    type: http
+    url: https
+  good:
+    type: http
+    url: https://example.org/sub/team(1)?token=KNOWN_TOK_R17
+rules:
+  - MATCH,DIRECT
+`;
+  const incompleteDiag = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed: https://example.org/sub?token=OTHER_SENTINEL_R17 and https://example.org/sub/team(1)?token=KNOWN_TOK_R17"',
+    incompleteUrlYaml,
+  );
+  assert.ok(!incompleteDiag.includes("OTHER_SENTINEL_R17"));
+  assert.ok(!incompleteDiag.includes("KNOWN_TOK_R17"));
+  assert.ok(!incompleteDiag.includes("https"));
+
+  // R17-H2: exact whole-path credential match takes precedence over structural prefix decomposition
+  const wholePathMatchYaml = `mixed-port: 7890
+secret: abc
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: &cache ./providers/abc-1a2b3c4d-2.yaml
+proxies:
+  - name: *cache
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: ./providers/abc-1a2b3c4d-2.yaml
+rules:
+  - MATCH,./providers/abc-1a2b3c4d-2.yaml
+`;
+  const wholeSummary = parseConfigSummary(wholePathMatchYaml);
+  assert.equal(wholeSummary.providers[0].path, "••••••••");
+  assert.equal(wholeSummary.proxies[0].name, "••••••••");
+  assert.equal(wholeSummary.proxies[0].editable, false);
+  assert.equal(wholeSummary.rules[0].raw, "MATCH,••••••••");
+  assert.equal(wholeSummary.rules[0].editable, false);
+  const wholePreview = maskYamlSecrets(wholePathMatchYaml);
+  assert.ok(!wholePreview.includes("abc-"));
+  assert.ok(!wholePreview.includes("1a2b3c4d"));
+  assert.ok(wholePreview.includes("path: &cache ••••••••"));
+  assert.ok(wholePreview.includes("- MATCH,••••••••"));
+
+  // R17-H3: structural path masks propagate consistently to independent literal listeners, groups, rules, chains, and rule round-trips
+  const literalRefsYaml = `mixed-port: 7890
+secret: abc
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: &cache ./providers/abc-1a2b3c4d-2.yaml
+proxies:
+  - name: *cache
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: 1a2b3c4d
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: ./providers/abc-1a2b3c4d-2.yaml
+proxy-groups:
+  - name: G1
+    type: select
+    proxies:
+      - ./providers/abc-1a2b3c4d-2.yaml
+rules:
+  - MATCH,./providers/abc-1a2b3c4d-2.yaml
+`;
+  const expectedMask = "./providers/••••••••-••••••••-2.yaml";
+  const litSummary = parseConfigSummary(literalRefsYaml);
+  assert.equal(litSummary.providers[0].path, expectedMask);
+  assert.equal(litSummary.proxies[0].name, expectedMask);
+  assert.equal(litSummary.proxies[0].masked, true);
+  assert.equal(litSummary.listeners[0].proxy, expectedMask);
+  assert.deepEqual(litSummary.groups[0].proxies, [expectedMask]);
+  assert.equal(litSummary.rules[0].raw, `MATCH,${expectedMask}`);
+  assert.equal(litSummary.rules[0].editable, false);
+  // Raw topology preserves original identities
+  assert.equal(litSummary.rawTopology.proxies[0].rawName, "./providers/abc-1a2b3c4d-2.yaml");
+  assert.equal(litSummary.rawTopology.listeners[0].proxy, "./providers/abc-1a2b3c4d-2.yaml");
+
+  const litPreview = maskYamlSecrets(literalRefsYaml);
+  assert.ok(!litPreview.includes("abc-"));
+  assert.ok(!litPreview.includes("1a2b3c4d"));
+  assert.ok(litPreview.includes(`proxy: ${expectedMask}`));
+  assert.ok(litPreview.includes(`- MATCH,${expectedMask}`));
+
+  const chains = buildChainSummaries(litSummary, {
+    "./providers/abc-1a2b3c4d-2.yaml": { alive: true },
+  });
+  assert.equal(chains[0].boundProxy, expectedMask);
+  assert.equal(chains[0].hops[1].name, expectedMask);
+  assert.equal(chains[0].hops[1].alive, true);
+  assert.ok(!JSON.stringify(chains).includes("abc-"));
+  assert.ok(!JSON.stringify(chains).includes("1a2b3c4d"));
+
+  // Round-trip rule reorder restores the original disk line without leaking or corrupting it
+  const reordered = mutateRules(
+    literalRefsYaml,
+    ["DOMAIN,example.com,DIRECT", `MATCH,${expectedMask}`],
+    [null, 0],
+  );
+  assert.ok(reordered.includes("- MATCH,./providers/abc-1a2b3c4d-2.yaml"));
+  assert.ok(!reordered.includes(expectedMask));
+
+  // Attempting to delete/modify the structurally masked rule is blocked with sanitized diagnostic
+  assert.throws(
+    () => mutateRules(literalRefsYaml, ["MATCH,DIRECT"], [null]),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.match(msg, /只读保护/);
+      assert.ok(!msg.includes("abc-"));
+      assert.ok(!msg.includes("1a2b3c4d"));
+      return true;
+    },
+  );
+
+  // Attempting to insert a new rule referencing the masked display label is rejected as placeholder collision
+  assert.throws(
+    () =>
+      mutateRules(
+        literalRefsYaml,
+        [`DOMAIN,example.com,${expectedMask}`, `MATCH,${expectedMask}`],
+        [null, 0],
+      ),
+    /脱敏占位标签冲突/,
+  );
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890
