@@ -1556,6 +1556,10 @@ function isProtectedProviderRef(
   if (rawRef !== rawRef.trim() || rawRef.includes(",") || rawRef.includes("••••")) {
     return true;
   }
+  // R15-M1: Unresolved provider references cannot round-trip through selectable provider chips.
+  if (!allRawProviders.includes(rawRef)) {
+    return true;
+  }
   if (
     redactedValues.has(rawRef) ||
     sanitizeTextWithRedactions(rawRef, redactedValues) !== rawRef
@@ -1572,36 +1576,40 @@ function isProtectedProviderRef(
 }
 
 /**
- * R13-H3 & R14-H3: Sanitize provider and rule-provider cache paths across every filename shape
- * emitted by `generateSafeProviderPath()` (exact stem, numeric collision `-2`, `-<8hex>`, and
- * `-<8hex>-2`), including short 1-3 char secret provider names.
+ * R13-H3, R14-H3 & R15-H2: Sanitize provider and rule-provider cache paths across every filename
+ * shape emitted by `generateSafeProviderPath()` by classifying original filename segments BEFORE
+ * generic substring replacement so overlapping secrets (e.g. short prefix + 8-hex hash) are both masked.
  */
 export function sanitizeProviderPath(
   pathVal: string,
   redactedValues: ReadonlyMap<string, string>,
 ): string {
   if (!pathVal || redactedValues.size === 0) return pathVal;
-  const subSanitized = sanitizeTextWithRedactions(pathVal, redactedValues);
   const redactStem = (stem: string): string => {
     const exact = redactedValues.get(stem);
     if (exact !== undefined) return exact;
     const hashMatch = /^(.+)-([0-9a-f]{8})(-\d+)?$/i.exec(stem);
     if (hashMatch) {
-      const prefixMasked = redactedValues.get(hashMatch[1]);
-      if (prefixMasked !== undefined) {
-        return `${prefixMasked}-${hashMatch[2]}${hashMatch[3] ?? ""}`;
+      const prefixMasked =
+        redactedValues.get(hashMatch[1]) ??
+        sanitizeTextWithRedactions(hashMatch[1], redactedValues);
+      const hashMasked = sanitizeTextWithRedactions(hashMatch[2], redactedValues);
+      if (prefixMasked !== hashMatch[1] || hashMasked !== hashMatch[2]) {
+        return `${prefixMasked}-${hashMasked}${hashMatch[3] ?? ""}`;
       }
     }
     const counterMatch = /^(.+)-(\d+)$/.exec(stem);
     if (counterMatch) {
-      const prefixMasked = redactedValues.get(counterMatch[1]);
-      if (prefixMasked !== undefined) {
+      const prefixMasked =
+        redactedValues.get(counterMatch[1]) ??
+        sanitizeTextWithRedactions(counterMatch[1], redactedValues);
+      if (prefixMasked !== counterMatch[1]) {
         return `${prefixMasked}-${counterMatch[2]}`;
       }
     }
-    return stem;
+    return sanitizeTextWithRedactions(stem, redactedValues);
   };
-  const parts = subSanitized.split(/([\\/])/);
+  const parts = pathVal.split(/([\\/])/);
   for (let i = 0; i < parts.length; i += 2) {
     const seg = parts[i];
     if (!seg) continue;
@@ -1625,13 +1633,15 @@ export function sanitizeProviderPath(
       }
     }
   }
-  return parts.join("");
+  return sanitizeTextWithRedactions(parts.join(""), redactedValues);
 }
 
 /**
- * R13-H4 & R14-H4: Sanitize subprocess validator (`mihomo -t`) stdout/stderr using known full
- * URL/secret mappings FIRST, then balanced-parenthesis generic URL masking, then unconditional
- * short-secret sanitization.
+ * R13-H4, R14-H4 & R15-H1: Sanitize subprocess validator (`mihomo -t`) stdout/stderr by:
+ * 1) applying known complete URL mappings first (preserving valid URL punctuation such as `)`),
+ * 2) masking any remaining URLs with balanced-parenthesis boundary detection BEFORE arbitrary
+ *    credential replacements can break `https://` scheme recognition, and
+ * 3) applying full credential and short-secret sanitization unconditionally.
  */
 export function sanitizeDiagnosticsForYaml(
   message: string,
@@ -1653,15 +1663,19 @@ export function sanitizeDiagnosticsForYaml(
   } catch {
     // Keep extraRedactions/extraSecrets if candidate YAML cannot be parsed cleanly.
   }
-  for (const key of redactionMap.keys()) {
-    if (key && !/^https?:\/\//i.test(key)) {
+  const urlOnlyRedactions = new Map<string, string>();
+  for (const [key, val] of redactionMap.entries()) {
+    if (!key) continue;
+    if (/^https?:\/\//i.test(key)) {
+      urlOnlyRedactions.set(key, val);
+    } else {
       explicitSecrets.push(key);
     }
   }
-  // Apply known full credential and URL mappings BEFORE generic URL regex rewriting so URLs
-  // containing valid punctuation like `)` are masked atomically in full.
-  const knownMasked = sanitizeTextWithRedactions(message, redactionMap);
-  const urlMasked = knownMasked.replace(/https?:\/\/[^\s"'<>\\]+/gi, (rawUrl) => {
+  // 1) Replace complete known YAML URLs first without letting non-URL secrets alter URL schemes.
+  const knownUrlsMasked = sanitizeTextWithRedactions(message, urlOnlyRedactions);
+  // 2) Mask any remaining non-verbatim URLs before arbitrary credential substitution runs.
+  const urlMasked = knownUrlsMasked.replace(/https?:\/\/[^\s"'<>\\]+/gi, (rawUrl) => {
     let core = rawUrl;
     let trail = "";
     while (core.length > 0) {
@@ -1684,6 +1698,7 @@ export function sanitizeDiagnosticsForYaml(
     }
     return `${maskUrl(core)}${trail}`;
   });
+  // 3) Apply full credential & unconditional short-secret sanitization last.
   const sanitized = sanitizeControllerDiagnostic(urlMasked, redactionMap, explicitSecrets);
   if (sanitized === "Mihomo 控制器请求失败（响应详情已脱敏）") {
     return "校验输出包含敏感信息，详情已脱敏。";

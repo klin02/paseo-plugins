@@ -1794,15 +1794,16 @@ rules:
       }),
     /包含脱敏或受保护的订阅引用/,
   );
-  // Filter-only edit (omitting `use`) still succeeds and preserves SECRET_PROV_R14 on disk
+  // Filter-only edit (omitting `use`) still succeeds and preserves SECRET_PROV_R14 in G1.use
   const filterOnlyRes = mutateUpsertGroup(protectedUseYaml, {
     originalName: "G1",
     name: "G1",
     type: "select",
     filter: "US",
   });
-  assert.ok(filterOnlyRes.includes("SECRET_PROV_R14"));
-  assert.ok(filterOnlyRes.includes("filter: US"));
+  const filterOnlyParsed = parseConfigSummary(filterOnlyRes);
+  assert.deepEqual(filterOnlyParsed.rawTopology.groups[0].use, ["ordinary", "SECRET_PROV_R14"]);
+  assert.equal(filterOnlyParsed.groups[0].filter, "US");
 
   // R14-H2: companion Auto group with protected subscription is marked protected and blocks sync overwrite
   const companionProtYaml = `mixed-port: 7890
@@ -1852,14 +1853,22 @@ rules:
       }),
     /不可通过自动同步覆盖其订阅列表/,
   );
-  // Parent can still update its own `use` without syncAutoGroup, leaving Auto untouched
+  // Parent can still update its own `use` without syncAutoGroup, leaving Auto.use untouched
   const parentOnlyRes = mutateUpsertGroup(companionProtYaml, {
     originalName: "Parent",
     name: "Parent",
     type: "select",
     use: ["s1", "s2"],
   });
-  assert.ok(parentOnlyRes.includes("SECRET_PROV_R14"));
+  const parentOnlyParsed = parseConfigSummary(parentOnlyRes);
+  assert.deepEqual(
+    parentOnlyParsed.rawTopology.groups.find((g) => g.rawName === "Auto")?.use,
+    ["s1", "SECRET_PROV_R14"],
+  );
+  assert.deepEqual(
+    parentOnlyParsed.rawTopology.groups.find((g) => g.rawName === "Parent")?.use,
+    ["s1", "s2"],
+  );
 
   // R14-H3: generated numeric collision suffixes (`abc-2.yaml`) and hash+counter (`abc-1a2b3c4d-2.yaml`) mask short secrets
   const collisionPathYaml = `mixed-port: 7890
@@ -1939,6 +1948,111 @@ rules:
   const aliasedSecParent = aliasedSecSummary.groups.find((g) => g.name === "Parent");
   assert.equal(aliasedSecParent?.autoSyncTargetIndex, null);
   assert.equal(aliasedSecParent?.autoSyncBlockedReason, "protected");
+});
+
+test("R15-H1, R15-H2 & R15-M1: scheme-overlapping credential diagnostics, overlapping cache-path redactions, and unresolved provider reference protection", () => {
+  // R15-H1: credential overlapping URL scheme (`secret: https`) never prevents masking non-verbatim URL tokens
+  const schemeSecretYaml = `mixed-port: 7890
+secret: https
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/sub/team(1)?token=KNOWN_TOK
+rules:
+  - MATCH,DIRECT
+`;
+  const schemeDiag = sanitizeDiagnosticsForYaml(
+    'level=error msg="fetch failed: https://example.org/sub?token=OTHER_SENTINEL and https://example.org/sub/team(1)?token=KNOWN_TOK"',
+    schemeSecretYaml,
+  );
+  assert.ok(!schemeDiag.includes("OTHER_SENTINEL"));
+  assert.ok(!schemeDiag.includes("KNOWN_TOK"));
+  assert.ok(!schemeDiag.includes("https"));
+
+  // R15-H2: overlapping short secret (`abc`) + 8-hex password (`1a2b3c4d`) both get masked in proxy & rule provider paths
+  const overlapPathYaml = `mixed-port: 7890
+secret: abc
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: 1a2b3c4d
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: ./providers/abc-1a2b3c4d-2.yaml
+rule-providers:
+  abc:
+    type: http
+    behavior: domain
+    url: https://example.org/rp
+    path: ./rules/abc-1a2b3c4d-2.yaml
+rules:
+  - MATCH,DIRECT
+`;
+  const overlapSummary = parseConfigSummary(overlapPathYaml);
+  assert.equal(overlapSummary.providers[0].path, "./providers/••••••••-••••••••-2.yaml");
+  assert.equal(overlapSummary.ruleProviders[0].path, "./rules/••••••••-••••••••-2.yaml");
+  const overlapPreview = maskYamlSecrets(overlapPathYaml);
+  assert.ok(!overlapPreview.includes("abc-"));
+  assert.ok(!overlapPreview.includes("1a2b3c4d"));
+
+  // R15-M1: unresolved provider reference (`missing`) in Auto.use marks Auto protected and blocks syncAutoGroup overwrite
+  const unresolvedUseYaml = `mixed-port: 7890
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/s1
+  s2:
+    type: http
+    url: https://example.org/s2
+proxy-groups:
+  - name: Auto
+    type: url-test
+    use:
+      - s1
+      - missing
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: Parent
+    type: select
+    proxies:
+      - Auto
+    use:
+      - s1
+rules:
+  - MATCH,Parent
+`;
+  const unresolvedSummary = parseConfigSummary(unresolvedUseYaml);
+  const unresolvedAuto = unresolvedSummary.groups.find((g) => g.name === "Auto");
+  const unresolvedParent = unresolvedSummary.groups.find((g) => g.name === "Parent");
+  assert.equal(unresolvedAuto?.hasProtectedUse, true);
+  assert.equal(unresolvedParent?.autoSyncTargetIndex, null);
+  assert.equal(unresolvedParent?.autoSyncBlockedReason, "protected");
+  assert.throws(
+    () =>
+      mutateUpsertGroup(unresolvedUseYaml, {
+        originalName: "Parent",
+        name: "Parent",
+        type: "select",
+        use: ["s1", "s2"],
+        syncAutoGroup: "Auto",
+      }),
+    /不可通过自动同步覆盖其订阅列表/,
+  );
+  // Filter-only edit on Auto (omitting `use`) still preserves `missing`
+  const autoFilterOnly = mutateUpsertGroup(unresolvedUseYaml, {
+    originalName: "Auto",
+    name: "Auto",
+    type: "url-test",
+    filter: "US",
+  });
+  assert.deepEqual(
+    parseConfigSummary(autoFilterOnly).rawTopology.groups.find((g) => g.rawName === "Auto")?.use,
+    ["s1", "missing"],
+  );
 });
 
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
