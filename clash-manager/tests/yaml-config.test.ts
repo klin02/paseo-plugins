@@ -2055,6 +2055,82 @@ rules:
   );
 });
 
+test("R16-H1, R16-H2 & R16-H3: URL-shaped credentials in diagnostics, pre-counter stem precedence in paths, and alias-shared cache path scalars", () => {
+  // R16-H1: URL-shaped credential (`secret: "https://"`) is NOT treated as a URL mapping before generic URL masking
+  const urlShapedSecretYaml = `mixed-port: 7890
+secret: "https://"
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/sub/team(1)?token=KNOWN_TOK_R16
+rules:
+  - MATCH,DIRECT
+`;
+  const urlShapedDiag = sanitizeDiagnosticsForYaml(
+    'level=error msg="fetch failed: https://example.org/sub?token=OTHER_SENTINEL_R16 and https://example.org/sub/team(1)?token=KNOWN_TOK_R16"',
+    urlShapedSecretYaml,
+  );
+  assert.ok(!urlShapedDiag.includes("OTHER_SENTINEL_R16"));
+  assert.ok(!urlShapedDiag.includes("KNOWN_TOK_R16"));
+  assert.ok(!urlShapedDiag.includes("https://"));
+
+  // R16-H2: exact credential on complete pre-counter stem (`abc-1a2b3c4d`) takes precedence over decomposing `abc` + `1a2b3c4d`
+  const preCounterSecretYaml = `mixed-port: 7890
+secret: abc
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: abc-1a2b3c4d
+proxy-providers:
+  p1:
+    type: http
+    url: https://example.org/p1
+    path: ./providers/abc-1a2b3c4d-2.yaml
+rule-providers:
+  r1:
+    type: http
+    behavior: domain
+    url: https://example.org/r1
+    path: ./rules/abc-1a2b3c4d-2.yaml
+rules:
+  - MATCH,DIRECT
+`;
+  const preCounterSummary = parseConfigSummary(preCounterSecretYaml);
+  assert.equal(preCounterSummary.providers[0].path, "./providers/••••••••-2.yaml");
+  assert.equal(preCounterSummary.ruleProviders[0].path, "./rules/••••••••-2.yaml");
+  const preCounterPreview = maskYamlSecrets(preCounterSecretYaml);
+  assert.ok(!preCounterPreview.includes("abc-1a2b3c4d"));
+  assert.ok(!preCounterPreview.includes("1a2b3c4d"));
+  assert.ok(preCounterPreview.includes("./providers/••••••••-2.yaml"));
+  assert.ok(preCounterPreview.includes("./rules/••••••••-2.yaml"));
+
+  // R16-H3: anchored path scalar `&cache` reused as an entity name (`*cache`) still classifies against original filename
+  const sharedPathScalarYaml = `mixed-port: 7890
+secret: abc
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: &cache ./providers/abc-1a2b3c4d-2.yaml
+proxies:
+  - name: *cache
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: 1a2b3c4d
+rules:
+  - MATCH,DIRECT
+`;
+  const sharedPathSummary = parseConfigSummary(sharedPathScalarYaml);
+  assert.equal(sharedPathSummary.providers[0].path, "./providers/••••••••-••••••••-2.yaml");
+  assert.equal(sharedPathSummary.proxies[0].name, "./providers/••••••••-••••••••-2.yaml");
+  const sharedPathPreview = maskYamlSecrets(sharedPathScalarYaml);
+  assert.ok(!sharedPathPreview.includes("abc-"));
+  assert.ok(!sharedPathPreview.includes("1a2b3c4d"));
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890

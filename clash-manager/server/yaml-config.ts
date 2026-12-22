@@ -565,7 +565,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = nameMasked ? sanitizeTextWithRedactions(rawName, redactedValues) : name;
+      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
       const type = asString(obj["type"], "socks5");
       rawTopologyProxies.push({
         index,
@@ -610,7 +610,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = nameMasked ? sanitizeTextWithRedactions(rawName, redactedValues) : name;
+      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
       const type = asString(obj["type"], "mixed");
       rawTopologyListeners.push({
         index,
@@ -651,7 +651,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = nameMasked ? sanitizeTextWithRedactions(rawName, redactedValues) : name;
+      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
       const type = asString(obj["type"], "select");
       const groupUrl = asString(obj["url"], "");
       const use = asStringArray(obj["use"]);
@@ -1576,38 +1576,49 @@ function isProtectedProviderRef(
 }
 
 /**
- * R13-H3, R14-H3 & R15-H2: Sanitize provider and rule-provider cache paths across every filename
- * shape emitted by `generateSafeProviderPath()` by classifying original filename segments BEFORE
- * generic substring replacement so overlapping secrets (e.g. short prefix + 8-hex hash) are both masked.
+ * R13-H3, R14-H3, R15-H2 & R16-H2: Sanitize provider and rule-provider cache paths across every
+ * filename shape emitted by `generateSafeProviderPath()` by classifying original filename segments
+ * BEFORE generic substring replacement and giving exact pre-counter stem matches precedence over
+ * prefix+hash decomposition.
  */
 export function sanitizeProviderPath(
   pathVal: string,
   redactedValues: ReadonlyMap<string, string>,
 ): string {
   if (!pathVal || redactedValues.size === 0) return pathVal;
-  const redactStem = (stem: string): string => {
-    const exact = redactedValues.get(stem);
+  const redactBaseSlug = (slug: string): string => {
+    const exact = redactedValues.get(slug);
     if (exact !== undefined) return exact;
-    const hashMatch = /^(.+)-([0-9a-f]{8})(-\d+)?$/i.exec(stem);
+    const hashMatch = /^(.+)-([0-9a-f]{8})$/i.exec(slug);
     if (hashMatch) {
       const prefixMasked =
         redactedValues.get(hashMatch[1]) ??
         sanitizeTextWithRedactions(hashMatch[1], redactedValues);
       const hashMasked = sanitizeTextWithRedactions(hashMatch[2], redactedValues);
       if (prefixMasked !== hashMatch[1] || hashMasked !== hashMatch[2]) {
-        return `${prefixMasked}-${hashMasked}${hashMatch[3] ?? ""}`;
+        return `${prefixMasked}-${hashMasked}`;
       }
     }
+    return sanitizeTextWithRedactions(slug, redactedValues);
+  };
+  const redactStem = (stem: string): string => {
+    const exact = redactedValues.get(stem);
+    if (exact !== undefined) return exact;
     const counterMatch = /^(.+)-(\d+)$/.exec(stem);
     if (counterMatch) {
-      const prefixMasked =
-        redactedValues.get(counterMatch[1]) ??
-        sanitizeTextWithRedactions(counterMatch[1], redactedValues);
-      if (prefixMasked !== counterMatch[1]) {
-        return `${prefixMasked}-${counterMatch[2]}`;
+      const preCounter = counterMatch[1];
+      const counter = counterMatch[2];
+      // R16-H2: Give an exact match on the complete pre-counter stem precedence over decomposing it.
+      const exactPreCounter = redactedValues.get(preCounter);
+      if (exactPreCounter !== undefined) {
+        return `${exactPreCounter}-${counter}`;
+      }
+      const nextPreCounter = redactBaseSlug(preCounter);
+      if (nextPreCounter !== preCounter) {
+        return `${nextPreCounter}-${counter}`;
       }
     }
-    return sanitizeTextWithRedactions(stem, redactedValues);
+    return redactBaseSlug(stem);
   };
   const parts = pathVal.split(/([\\/])/);
   for (let i = 0; i < parts.length; i += 2) {
@@ -1637,8 +1648,9 @@ export function sanitizeProviderPath(
 }
 
 /**
- * R13-H4, R14-H4 & R15-H1: Sanitize subprocess validator (`mihomo -t`) stdout/stderr by:
- * 1) applying known complete URL mappings first (preserving valid URL punctuation such as `)`),
+ * R13-H4, R14-H4, R15-H1 & R16-H1: Sanitize subprocess validator (`mihomo -t`) stdout/stderr by:
+ * 1) applying ONLY entries originally classified as `mode === "url"` (preserving valid URL schemes
+ *    and punctuation such as `)`, while excluding URL-shaped credentials like `secret: "https://"`),
  * 2) masking any remaining URLs with balanced-parenthesis boundary detection BEFORE arbitrary
  *    credential replacements can break `https://` scheme recognition, and
  * 3) applying full credential and short-secret sanitization unconditionally.
@@ -1651,28 +1663,40 @@ export function sanitizeDiagnosticsForYaml(
 ): string {
   if (!message) return message;
   const redactionMap = new Map<string, string>(extraRedactions ?? []);
+  const urlOnlyRedactions = new Map<string, string>();
   const explicitSecrets: string[] = [...(extraSecrets ?? [])];
+  if (extraRedactions) {
+    for (const key of extraRedactions.keys()) {
+      if (key) explicitSecrets.push(key);
+    }
+  }
   try {
     const doc = parseDocument(yamlText, { merge: true, prettyErrors: false });
     if (doc.errors.length === 0 && doc.contents) {
-      const yamlMap = computeRedactionMap(doc, extraRedactions);
-      for (const [k, v] of yamlMap.entries()) {
-        redactionMap.set(k, v);
+      const plan = buildRedactionPlan(doc);
+      for (const [scalar, mode] of plan.scalars.entries()) {
+        if (scalar.value == null || String(scalar.value) === "") continue;
+        const original = String(scalar.value);
+        const masked =
+          mode === "url"
+            ? maskUrl(original)
+            : mode === "colon"
+              ? maskColonCredential(original)
+              : "••••••••";
+        if (masked === original) continue;
+        redactionMap.set(original, masked);
+        if (mode === "url") {
+          urlOnlyRedactions.set(original, masked);
+        } else {
+          explicitSecrets.push(original);
+        }
       }
     }
   } catch {
     // Keep extraRedactions/extraSecrets if candidate YAML cannot be parsed cleanly.
   }
-  const urlOnlyRedactions = new Map<string, string>();
-  for (const [key, val] of redactionMap.entries()) {
-    if (!key) continue;
-    if (/^https?:\/\//i.test(key)) {
-      urlOnlyRedactions.set(key, val);
-    } else {
-      explicitSecrets.push(key);
-    }
-  }
-  // 1) Replace complete known YAML URLs first without letting non-URL secrets alter URL schemes.
+  // 1) Replace complete known YAML URLs (classified as mode === "url") first without letting
+  //    URL-shaped credentials like `secret: "https://"` alter URL scheme boundaries.
   const knownUrlsMasked = sanitizeTextWithRedactions(message, urlOnlyRedactions);
   // 2) Mask any remaining non-verbatim URLs before arbitrary credential substitution runs.
   const urlMasked = knownUrlsMasked.replace(/https?:\/\/[^\s"'<>\\]+/gi, (rawUrl) => {
@@ -2018,9 +2042,12 @@ function applyReferenceTargetRedactions(
   const redactRule = (val: string) => redactRuleStringByEntities(val, redactedValues).text;
   const redactPath = (val: string) => sanitizeProviderPath(val, redactedValues);
 
-  for (const scalar of targets.entityScalars) applyScalar(scalar, redactEntity);
-  for (const scalar of targets.ruleScalars) applyScalar(scalar, redactRule);
+  // R16-H3: Run structural path & rule redactions BEFORE generic entity redactions so shared
+  // anchored scalars (e.g. `&cache` reused as both a provider path and entity name) are classified
+  // against their original filename/rule structure before substring replacement runs.
   for (const scalar of targets.pathScalars) applyScalar(scalar, redactPath);
+  for (const scalar of targets.ruleScalars) applyScalar(scalar, redactRule);
+  for (const scalar of targets.entityScalars) applyScalar(scalar, redactEntity);
 
   for (const [scalar, nextVal] of pendingScalarUpdates.entries()) {
     scalar.value = nextVal;
