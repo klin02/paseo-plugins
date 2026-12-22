@@ -9,7 +9,13 @@ export const US_CMIN_FILTER =
  * default form values, bulk selection, or live actions.
  */
 export function isSelectableEntityName(name: string, masked?: boolean): boolean {
-  return Boolean(name) && !masked && name === name.trim() && !name.includes(",");
+  return (
+    Boolean(name) &&
+    !masked &&
+    !name.includes("••••") &&
+    name === name.trim() &&
+    !name.includes(",")
+  );
 }
 
 const US_SAMPLE_NAMES = [

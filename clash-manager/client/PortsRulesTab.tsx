@@ -727,13 +727,16 @@ export function PortsRulesTab({
             ) : null}
           </View>
           <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-            {group.editable && selectableProviders.length > 0 ? (
+            {group.editable &&
+            (selectableProviders.length > 0 || group.use.length > 0 || Boolean(group.filter)) ? (
               <ActionButton
                 theme={theme}
                 label={
                   groupSourceDraft?.groupName === group.name
                     ? "收起订阅范围"
-                    : `订阅来源 (${group.use.length}/${selectableProviders.length})`
+                    : selectableProviders.length > 0
+                      ? `订阅来源 (${group.use.length}/${selectableProviders.length})`
+                      : `订阅与筛选 (${group.use.length})`
                 }
                 compact
                 disabled={!canWrite || busyKey !== null}
@@ -767,54 +770,61 @@ export function PortsRulesTab({
               选择用于此中间跳的订阅（可多选或全选）
             </Text>
             {(() => {
-              const groupHasProtectedUse = group.use.some((u) => !isSelectableEntityName(u));
+              const selectableProviderNameSet = new Set(selectableProviders.map((p) => p.name));
+              const groupHasProtectedUse =
+                group.hasProtectedUse === true ||
+                group.use.some(
+                  (u) => !isSelectableEntityName(u) || !selectableProviderNameSet.has(u),
+                );
               return (
                 <>
                   {groupHasProtectedUse ? (
                     <Text style={{ color: c.statusWarning, fontSize: 11 }}>
-                      当前代理组包含脱敏或特殊命名订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
+                      当前代理组包含脱敏或受保护的订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
                     </Text>
                   ) : null}
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    <Chip
-                      theme={theme}
-                      label={`全部订阅 (${selectableProviders.length})`}
-                      selected={
-                        selectableProviders.length > 0 &&
-                        selectableProviders.every((p) => groupSourceDraft.use.includes(p.name))
-                      }
-                      disabled={groupHasProtectedUse}
-                      onPress={() => {
-                        if (groupHasProtectedUse) return;
-                        setGroupSourceDraft((prev) =>
-                          prev ? { ...prev, use: selectableProviders.map((p) => p.name) } : prev,
+                  {selectableProviders.length > 0 ? (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <Chip
+                        theme={theme}
+                        label={`全部订阅 (${selectableProviders.length})`}
+                        selected={
+                          selectableProviders.length > 0 &&
+                          selectableProviders.every((p) => groupSourceDraft.use.includes(p.name))
+                        }
+                        disabled={groupHasProtectedUse}
+                        onPress={() => {
+                          if (groupHasProtectedUse) return;
+                          setGroupSourceDraft((prev) =>
+                            prev ? { ...prev, use: selectableProviders.map((p) => p.name) } : prev,
+                          );
+                        }}
+                      />
+                      {selectableProviders.map((p) => {
+                        const picked = groupSourceDraft.use.includes(p.name);
+                        const countLabel = p.live ? ` (${p.live.nodeCount})` : "";
+                        return (
+                          <Chip
+                            key={p.name}
+                            theme={theme}
+                            label={`${p.name}${countLabel}`}
+                            selected={picked}
+                            disabled={groupHasProtectedUse}
+                            onPress={() => {
+                              if (groupHasProtectedUse) return;
+                              setGroupSourceDraft((prev) => {
+                                if (!prev) return prev;
+                                const nextUse = prev.use.includes(p.name)
+                                  ? prev.use.filter((x) => x !== p.name)
+                                  : [...prev.use, p.name];
+                                return { ...prev, use: nextUse };
+                              });
+                            }}
+                          />
                         );
-                      }}
-                    />
-                    {selectableProviders.map((p) => {
-                      const picked = groupSourceDraft.use.includes(p.name);
-                      const countLabel = p.live ? ` (${p.live.nodeCount})` : "";
-                      return (
-                        <Chip
-                          key={p.name}
-                          theme={theme}
-                          label={`${p.name}${countLabel}`}
-                          selected={picked}
-                          disabled={groupHasProtectedUse}
-                          onPress={() => {
-                            if (groupHasProtectedUse) return;
-                            setGroupSourceDraft((prev) => {
-                              if (!prev) return prev;
-                              const nextUse = prev.use.includes(p.name)
-                                ? prev.use.filter((x) => x !== p.name)
-                                : [...prev.use, p.name];
-                              return { ...prev, use: nextUse };
-                            });
-                          }}
-                        />
-                      );
-                    })}
-                  </View>
+                      })}
+                    </View>
+                  ) : null}
                 </>
               );
             })()}

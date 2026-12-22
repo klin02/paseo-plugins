@@ -91,6 +91,7 @@ export const proxyGroupViewSchema = z.object({
   masked: z.boolean().optional(),
   type: z.string(),
   editable: z.boolean(),
+  hasProtectedUse: z.boolean().optional(),
   autoSyncTargetIndex: z.number().nullable().optional(),
   autoSyncBlockedReason: z.enum(["multiple", "shared", "protected"]).nullable().optional(),
   use: z.array(z.string()),

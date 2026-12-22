@@ -427,19 +427,20 @@ export function parseConfigSummary(
     .map((entry) => asString(entry))
     .filter((line) => line.trim().length > 0);
 
-  // R13-M1: Capture raw structural anchor/merge protection before redacting the AST so
-  // autoSyncBlockedReason classifies alias-backed children (e.g. `use: *sources`) as "protected".
+  // R13-M1 & R14-M1: Capture raw structural anchor/alias/merge protection (including aliased section
+  // keys like `*k :` for `proxy-groups`) before redacting the AST so summary agrees with mutators.
   const rawReferencedAnchors = collectReferencedAnchors(doc.contents);
-  const rawGroupsSectionNode = (() => {
+  const rawGroupsPair = (() => {
     for (const pair of (doc.contents as YAMLMap).items) {
       if (isMergeKeyNode(pair.key)) continue;
       const keyInfo = resolveKeyLabel(doc, pair.key);
       if (keyInfo.known && keyInfo.text.toLowerCase() === "proxy-groups") {
-        return pair.value;
+        return pair;
       }
     }
     return undefined;
   })();
+  const rawGroupsSectionNode = rawGroupsPair?.value;
   const rootHasMerge = (() => {
     try {
       assertNoMergeInheritance(doc.contents as YAMLMap, "root");
@@ -450,6 +451,13 @@ export function parseConfigSummary(
   })();
   const groupsSectionProtected = (() => {
     if (rootHasMerge) return true;
+    if (!rawGroupsPair) return false;
+    if (isAlias(rawGroupsPair.key)) return true;
+    try {
+      assertNoSharedAnchors(rawGroupsPair.key, rawReferencedAnchors, "proxy-groups");
+    } catch {
+      return true;
+    }
     if (rawGroupsSectionNode === undefined || rawGroupsSectionNode === null) return false;
     if (isAlias(rawGroupsSectionNode) || !isSeq(rawGroupsSectionNode)) return true;
     const anchor = (rawGroupsSectionNode as { anchor?: string }).anchor;
@@ -681,10 +689,21 @@ export function parseConfigSummary(
       };
     });
 
-  // R12-H4: Compute unambiguous auto-sync companion eligibility from unredacted topology + sub-rules.
+  // R12-H4, R14-H1 & R14-H2: Compute authoritative protected-use flags and unambiguous auto-sync
+  // companion eligibility from unredacted topology + sub-rules + provider routing references.
+  const allRawProviderNames = rawTopologyProviders.map((p) => p.rawName);
+  const groupHasProtectedUseFlags = rawTopologyGroups.map((rawGroup) =>
+    rawGroup.use.some((ref) => isProtectedProviderRef(ref, allRawProviderNames, redactedValues)),
+  );
   const groups: Omit<ProxyGroupView, "live">[] = baseGroups.map((group, idx) => {
+    const hasProtectedUse = groupHasProtectedUseFlags[idx] === true;
     if (group.type.toLowerCase() !== "select") {
-      return { ...group, autoSyncTargetIndex: null, autoSyncBlockedReason: null };
+      return {
+        ...group,
+        hasProtectedUse,
+        autoSyncTargetIndex: null,
+        autoSyncBlockedReason: null,
+      };
     }
     const rawGroup = rawTopologyGroups[idx];
     const autoChildIndices: number[] = [];
@@ -704,10 +723,20 @@ export function parseConfigSummary(
       }
     }
     if (autoChildIndices.length === 0) {
-      return { ...group, autoSyncTargetIndex: null, autoSyncBlockedReason: null };
+      return {
+        ...group,
+        hasProtectedUse,
+        autoSyncTargetIndex: null,
+        autoSyncBlockedReason: null,
+      };
     }
     if (autoChildIndices.length > 1) {
-      return { ...group, autoSyncTargetIndex: null, autoSyncBlockedReason: "multiple" };
+      return {
+        ...group,
+        hasProtectedUse,
+        autoSyncTargetIndex: null,
+        autoSyncBlockedReason: "multiple",
+      };
     }
     const childIdx = autoChildIndices[0];
     const child = baseGroups[childIdx];
@@ -716,15 +745,31 @@ export function parseConfigSummary(
       !child.editable ||
       child.masked ||
       rawGroupStructurallyProtected[childIdx] === true ||
+      groupHasProtectedUseFlags[childIdx] === true ||
       rawChild.rawName !== rawChild.rawName.trim() ||
       rawChild.rawName.includes(",")
     ) {
-      return { ...group, autoSyncTargetIndex: null, autoSyncBlockedReason: "protected" };
+      return {
+        ...group,
+        hasProtectedUse,
+        autoSyncTargetIndex: null,
+        autoSyncBlockedReason: "protected",
+      };
     }
     if (isGroupSharedOutsideParent(rawData, rawGroup.rawName, rawChild.rawName)) {
-      return { ...group, autoSyncTargetIndex: null, autoSyncBlockedReason: "shared" };
+      return {
+        ...group,
+        hasProtectedUse,
+        autoSyncTargetIndex: null,
+        autoSyncBlockedReason: "shared",
+      };
     }
-    return { ...group, autoSyncTargetIndex: childIdx, autoSyncBlockedReason: null };
+    return {
+      ...group,
+      hasProtectedUse,
+      autoSyncTargetIndex: childIdx,
+      autoSyncBlockedReason: null,
+    };
   });
 
   // R10-H3 & R11-H1: Redact entity-aware rule references (including short 1-3 char secret names)
@@ -1498,8 +1543,38 @@ export function sanitizeControllerDiagnostic(
 }
 
 /**
- * R13-H3: Sanitize provider and rule-provider cache paths (including short 1-3 char secret
- * provider names embedded in generated `./providers/<name>.yaml` or `<name>-<hash>.yaml` paths).
+ * R14-H1 & R14-H2: Authoritative check for whether a raw provider name inside a group's `use` list
+ * is protected (masked, whitespace/comma-bearing, placeholder-bearing, or colliding with a redacted
+ * provider label) and therefore cannot safely round-trip through structured UI `use` replacement.
+ */
+function isProtectedProviderRef(
+  rawRef: string,
+  allRawProviders: ReadonlyArray<string>,
+  redactedValues: ReadonlyMap<string, string>,
+): boolean {
+  if (!rawRef) return false;
+  if (rawRef !== rawRef.trim() || rawRef.includes(",") || rawRef.includes("••••")) {
+    return true;
+  }
+  if (
+    redactedValues.has(rawRef) ||
+    sanitizeTextWithRedactions(rawRef, redactedValues) !== rawRef
+  ) {
+    return true;
+  }
+  // Ambiguous collision: another distinct raw provider masks to this same display label.
+  for (const prov of allRawProviders) {
+    if (prov !== rawRef && sanitizeTextWithRedactions(prov, redactedValues) === rawRef) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * R13-H3 & R14-H3: Sanitize provider and rule-provider cache paths across every filename shape
+ * emitted by `generateSafeProviderPath()` (exact stem, numeric collision `-2`, `-<8hex>`, and
+ * `-<8hex>-2`), including short 1-3 char secret provider names.
  */
 export function sanitizeProviderPath(
   pathVal: string,
@@ -1507,6 +1582,25 @@ export function sanitizeProviderPath(
 ): string {
   if (!pathVal || redactedValues.size === 0) return pathVal;
   const subSanitized = sanitizeTextWithRedactions(pathVal, redactedValues);
+  const redactStem = (stem: string): string => {
+    const exact = redactedValues.get(stem);
+    if (exact !== undefined) return exact;
+    const hashMatch = /^(.+)-([0-9a-f]{8})(-\d+)?$/i.exec(stem);
+    if (hashMatch) {
+      const prefixMasked = redactedValues.get(hashMatch[1]);
+      if (prefixMasked !== undefined) {
+        return `${prefixMasked}-${hashMatch[2]}${hashMatch[3] ?? ""}`;
+      }
+    }
+    const counterMatch = /^(.+)-(\d+)$/.exec(stem);
+    if (counterMatch) {
+      const prefixMasked = redactedValues.get(counterMatch[1]);
+      if (prefixMasked !== undefined) {
+        return `${prefixMasked}-${counterMatch[2]}`;
+      }
+    }
+    return stem;
+  };
   const parts = subSanitized.split(/([\\/])/);
   for (let i = 0; i < parts.length; i += 2) {
     const seg = parts[i];
@@ -1516,21 +1610,18 @@ export function sanitizeProviderPath(
       parts[i] = exact;
       continue;
     }
-    const hashMatch = /^(.+)-([0-9a-f]{8})(\.[^.]+)$/i.exec(seg);
-    if (hashMatch) {
-      const prefixMasked = redactedValues.get(hashMatch[1]);
-      if (prefixMasked !== undefined) {
-        parts[i] = `${prefixMasked}-${hashMatch[2]}${hashMatch[3]}`;
-        continue;
-      }
-    }
     const dotIdx = seg.lastIndexOf(".");
     if (dotIdx > 0) {
       const stem = seg.slice(0, dotIdx);
       const ext = seg.slice(dotIdx);
-      const stemMasked = redactedValues.get(stem);
-      if (stemMasked !== undefined) {
-        parts[i] = `${stemMasked}${ext}`;
+      const nextStem = redactStem(stem);
+      if (nextStem !== stem) {
+        parts[i] = `${nextStem}${ext}`;
+      }
+    } else {
+      const nextSeg = redactStem(seg);
+      if (nextSeg !== seg) {
+        parts[i] = nextSeg;
       }
     }
   }
@@ -1538,8 +1629,9 @@ export function sanitizeProviderPath(
 }
 
 /**
- * R13-H4: Sanitize subprocess validator (`mihomo -t`) stdout/stderr using secrets extracted from
- * the candidate YAML plus plugin settings secrets and URL token masking.
+ * R13-H4 & R14-H4: Sanitize subprocess validator (`mihomo -t`) stdout/stderr using known full
+ * URL/secret mappings FIRST, then balanced-parenthesis generic URL masking, then unconditional
+ * short-secret sanitization.
  */
 export function sanitizeDiagnosticsForYaml(
   message: string,
@@ -1566,10 +1658,30 @@ export function sanitizeDiagnosticsForYaml(
       explicitSecrets.push(key);
     }
   }
-  const urlMasked = message.replace(/https?:\/\/[^\s"'<>\\)]+/gi, (rawUrl) => {
-    const trailMatch = /[.,;:]+$/.exec(rawUrl);
-    const core = trailMatch ? rawUrl.slice(0, -trailMatch[0].length) : rawUrl;
-    const trail = trailMatch ? trailMatch[0] : "";
+  // Apply known full credential and URL mappings BEFORE generic URL regex rewriting so URLs
+  // containing valid punctuation like `)` are masked atomically in full.
+  const knownMasked = sanitizeTextWithRedactions(message, redactionMap);
+  const urlMasked = knownMasked.replace(/https?:\/\/[^\s"'<>\\]+/gi, (rawUrl) => {
+    let core = rawUrl;
+    let trail = "";
+    while (core.length > 0) {
+      const last = core[core.length - 1];
+      if (last === "." || last === "," || last === ";" || last === ":" || last === "!" || last === "?") {
+        trail = `${last}${trail}`;
+        core = core.slice(0, -1);
+        continue;
+      }
+      if (last === ")") {
+        const opens = (core.match(/\(/g) ?? []).length;
+        const closes = (core.match(/\)/g) ?? []).length;
+        if (closes > opens) {
+          trail = `${last}${trail}`;
+          core = core.slice(0, -1);
+          continue;
+        }
+      }
+      break;
+    }
     return `${maskUrl(core)}${trail}`;
   });
   const sanitized = sanitizeControllerDiagnostic(urlMasked, redactionMap, explicitSecrets);
@@ -3553,13 +3665,25 @@ export function mutateUpsertGroup(
     const existingUseNode = entry.get("use", true);
     if (seqMatchesStrings(existingUseNode, input.use)) {
       // Preserve existing AST sequence and any attached comments (including `use: [] # comment`).
-    } else if (input.use.length === 0) {
-      entry.delete("use");
     } else {
-      for (const provRef of input.use) {
-        assertNotMaskedPlaceholderCollision(provRef, allNames.providers, redactionMap, "代理组订阅引用");
+      // R14-H1: Reject structured `use` replacement when existing group references protected providers.
+      const existingRawUse = asStringArray(resolvedEntry["use"]);
+      if (
+        existingIndex >= 0 &&
+        existingRawUse.some((ref) => isProtectedProviderRef(ref, allNames.providers, redactionMap))
+      ) {
+        throw new Error(
+          `代理组「${sanitizeTextWithRedactions(originalName ?? targetName, redactionMap)}」包含脱敏或受保护的订阅引用，不可通过结构化界面修改订阅列表，请在高级 YAML 中编辑。`,
+        );
       }
-      entry.set("use", doc.createNode(input.use));
+      if (input.use.length === 0) {
+        entry.delete("use");
+      } else {
+        for (const provRef of input.use) {
+          assertNotMaskedPlaceholderCollision(provRef, allNames.providers, redactionMap, "代理组订阅引用");
+        }
+        entry.set("use", doc.createNode(input.use));
+      }
     }
   }
 
@@ -3672,13 +3796,26 @@ export function mutateUpsertGroup(
       const existingAutoUseNode = autoItem.get("use", true);
       if (seqMatchesStrings(existingAutoUseNode, input.use)) {
         // Preserve AST sequence & comments.
-      } else if (input.use.length === 0) {
-        autoItem.delete("use");
       } else {
-        for (const provRef of input.use) {
-          assertNotMaskedPlaceholderCollision(provRef, allNames.providers, redactionMap, "代理组订阅引用");
+        // R14-H2: Never overwrite a companion auto group's protected subscription memberships.
+        const existingAutoRawUse = asStringArray(resolvedAuto["use"]);
+        if (
+          existingAutoRawUse.some((ref) =>
+            isProtectedProviderRef(ref, allNames.providers, redactionMap),
+          )
+        ) {
+          throw new Error(
+            `自动优选代理组「${safeAutoLabel}」包含脱敏或受保护的订阅引用，不可通过自动同步覆盖其订阅列表，请在高级 YAML 中编辑。`,
+          );
         }
-        autoItem.set("use", doc.createNode(input.use));
+        if (input.use.length === 0) {
+          autoItem.delete("use");
+        } else {
+          for (const provRef of input.use) {
+            assertNotMaskedPlaceholderCollision(provRef, allNames.providers, redactionMap, "代理组订阅引用");
+          }
+          autoItem.set("use", doc.createNode(input.use));
+        }
       }
     }
     if (input.filter !== undefined) setOrDelete(autoItem, "filter", input.filter);

@@ -91,6 +91,7 @@ interface GroupDraft {
   type: "select" | "url-test" | "fallback" | "load-balance";
   use: string[];
   initialUse: string[];
+  hasProtectedUse: boolean;
   proxies: string[];
   initialProxies: string[];
   filter: string;
@@ -180,6 +181,7 @@ export function ConfigTab({
     type: "select",
     use: [],
     initialUse: [],
+    hasProtectedUse: false,
     proxies: [],
     initialProxies: [],
     filter: "",
@@ -398,6 +400,7 @@ export function ConfigTab({
       type: "select",
       use: defaultUse,
       initialUse: [],
+      hasProtectedUse: false,
       proxies: [],
       initialProxies: [],
       filter: "",
@@ -414,6 +417,14 @@ export function ConfigTab({
       group.type === "url-test" || group.type === "fallback" || group.type === "load-balance"
         ? group.type
         : "select";
+    const selectableProviderNameSet = new Set(
+      state.providers
+        .filter((p) => isSelectableEntityName(p.name, p.masked))
+        .map((p) => p.name),
+    );
+    const hasProtectedUse =
+      group.hasProtectedUse === true ||
+      group.use.some((u) => !isSelectableEntityName(u) || !selectableProviderNameSet.has(u));
     setGroupDraft({
       openedRevision: state.resolved.revision,
       originalName: group.name,
@@ -421,6 +432,7 @@ export function ConfigTab({
       type: t,
       use: [...group.use],
       initialUse: [...group.use],
+      hasProtectedUse,
       proxies: [...group.proxies],
       initialProxies: [...group.proxies],
       filter: group.filter,
@@ -1458,14 +1470,22 @@ export function ConfigTab({
             <View style={{ gap: 6 }}>
               <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>关联订阅</Text>
               {(() => {
+                const selectableProviderNameSet = new Set(
+                  state.providers
+                    .filter((p) => isSelectableEntityName(p.name, p.masked))
+                    .map((p) => p.name),
+                );
                 const groupModalHasProtectedUse =
                   Boolean(groupDraft.originalName) &&
-                  groupDraft.initialUse.some((u) => !isSelectableEntityName(u));
+                  (groupDraft.hasProtectedUse ||
+                    groupDraft.initialUse.some(
+                      (u) => !isSelectableEntityName(u) || !selectableProviderNameSet.has(u),
+                    ));
                 return (
                   <>
                     {groupModalHasProtectedUse ? (
                       <Text style={{ color: c.statusWarning, fontSize: 11 }}>
-                        当前代理组包含脱敏或特殊命名订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
+                        当前代理组包含脱敏或受保护的订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
                       </Text>
                     ) : null}
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>

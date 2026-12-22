@@ -5,6 +5,7 @@ import {
   US_ONLY_FILTER,
   assessProviderFilterForUs,
   compileFilterRegex,
+  isSelectableEntityName,
   isUsOnlyGroupFilter,
 } from "../shared/filters.ts";
 import {
@@ -1758,6 +1759,186 @@ rules:
   const aliasParent = aliasChildSummary.groups.find((g) => g.name === "Parent");
   assert.equal(aliasParent?.autoSyncTargetIndex, null);
   assert.equal(aliasParent?.autoSyncBlockedReason, "protected");
+});
+
+test("R14-H1, R14-H2, R14-H3, R14-H4 & R14-M1: protected-use server lock, companion protected-use guard, collision-suffixed cache paths, parenthesized URL diagnostics, and aliased proxy-groups section key", () => {
+  // R14-H1: placeholder fails isSelectableEntityName, summary marks hasProtectedUse, and server blocks replacing `use`
+  assert.equal(isSelectableEntityName("••••••••"), false);
+  const protectedUseYaml = `mixed-port: 7890
+secret: SECRET_PROV_R14
+proxy-providers:
+  ordinary:
+    type: http
+    url: https://example.org/ordinary
+  SECRET_PROV_R14:
+    type: http
+    url: https://example.org/secret
+proxy-groups:
+  - name: G1
+    type: select
+    use:
+      - ordinary
+      - SECRET_PROV_R14
+rules:
+  - MATCH,G1
+`;
+  const protSummary = parseConfigSummary(protectedUseYaml);
+  assert.equal(protSummary.groups[0].hasProtectedUse, true);
+  assert.throws(
+    () =>
+      mutateUpsertGroup(protectedUseYaml, {
+        originalName: "G1",
+        name: "G1",
+        type: "select",
+        use: ["ordinary"],
+      }),
+    /包含脱敏或受保护的订阅引用/,
+  );
+  // Filter-only edit (omitting `use`) still succeeds and preserves SECRET_PROV_R14 on disk
+  const filterOnlyRes = mutateUpsertGroup(protectedUseYaml, {
+    originalName: "G1",
+    name: "G1",
+    type: "select",
+    filter: "US",
+  });
+  assert.ok(filterOnlyRes.includes("SECRET_PROV_R14"));
+  assert.ok(filterOnlyRes.includes("filter: US"));
+
+  // R14-H2: companion Auto group with protected subscription is marked protected and blocks sync overwrite
+  const companionProtYaml = `mixed-port: 7890
+secret: SECRET_PROV_R14
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/s1
+  s2:
+    type: http
+    url: https://example.org/s2
+  SECRET_PROV_R14:
+    type: http
+    url: https://example.org/secret
+proxy-groups:
+  - name: Auto
+    type: url-test
+    use:
+      - s1
+      - SECRET_PROV_R14
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: Parent
+    type: select
+    proxies:
+      - Auto
+    use:
+      - s1
+rules:
+  - MATCH,Parent
+`;
+  const compSummary = parseConfigSummary(companionProtYaml);
+  const compParent = compSummary.groups.find((g) => g.name === "Parent");
+  const compAuto = compSummary.groups.find((g) => g.name === "Auto");
+  assert.equal(compParent?.hasProtectedUse, false);
+  assert.equal(compAuto?.hasProtectedUse, true);
+  assert.equal(compParent?.autoSyncTargetIndex, null);
+  assert.equal(compParent?.autoSyncBlockedReason, "protected");
+  assert.throws(
+    () =>
+      mutateUpsertGroup(companionProtYaml, {
+        originalName: "Parent",
+        name: "Parent",
+        type: "select",
+        use: ["s1", "s2"],
+        syncAutoGroup: "Auto",
+      }),
+    /不可通过自动同步覆盖其订阅列表/,
+  );
+  // Parent can still update its own `use` without syncAutoGroup, leaving Auto untouched
+  const parentOnlyRes = mutateUpsertGroup(companionProtYaml, {
+    originalName: "Parent",
+    name: "Parent",
+    type: "select",
+    use: ["s1", "s2"],
+  });
+  assert.ok(parentOnlyRes.includes("SECRET_PROV_R14"));
+
+  // R14-H3: generated numeric collision suffixes (`abc-2.yaml`) and hash+counter (`abc-1a2b3c4d-2.yaml`) mask short secrets
+  const collisionPathYaml = `mixed-port: 7890
+secret: abc
+proxy-providers:
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: ./providers/abc-2.yaml
+  other:
+    type: http
+    url: https://example.org/other
+    path: ./providers/abc-1a2b3c4d-2.yaml
+rule-providers:
+  abc:
+    type: http
+    behavior: domain
+    url: https://example.org/rp
+    path: ./rules/abc-2.yaml
+rules:
+  - MATCH,DIRECT
+`;
+  const collSummary = parseConfigSummary(collisionPathYaml);
+  assert.equal(collSummary.providers[0].path, "./providers/••••••••-2.yaml");
+  assert.equal(collSummary.providers[1].path, "./providers/••••••••-1a2b3c4d-2.yaml");
+  assert.equal(collSummary.ruleProviders[0].path, "./rules/••••••••-2.yaml");
+  const collPreview = maskYamlSecrets(collisionPathYaml);
+  assert.ok(!collPreview.includes("abc-2.yaml"));
+  assert.ok(!collPreview.includes("abc-1a2b3c4d-2.yaml"));
+
+  // R14-H4: validator URLs containing balanced parentheses like `team(1)?token=URL_SENTINEL` are masked completely
+  const parenUrlYaml = `mixed-port: 7890
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/sub/team(1)?token=URL_SENTINEL
+rules:
+  - MATCH,DIRECT
+`;
+  const parenDiag1 = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed to fetch https://example.org/sub/team(1)?token=URL_SENTINEL"',
+    parenUrlYaml,
+  );
+  assert.ok(!parenDiag1.includes("URL_SENTINEL"));
+  // Even an echoed variant not verbatim in YAML (e.g. different query) with balanced `)` is masked
+  const parenDiag2 = sanitizeDiagnosticsForYaml(
+    'level=error msg="(see https://example.org/sub/team(2)?token=OTHER_SENTINEL)"',
+    parenUrlYaml,
+  );
+  assert.ok(!parenDiag2.includes("OTHER_SENTINEL"));
+  assert.ok(parenDiag2.endsWith(')"'));
+
+  // R14-M1: aliased `proxy-groups` section key marks companion as "protected" matching ensureSeqSection()
+  const aliasedSectionKeyYaml = `mixed-port: 7890
+section: &k proxy-groups
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/s1
+*k :
+  - name: Auto
+    type: url-test
+    use:
+      - s1
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: Parent
+    type: select
+    proxies:
+      - Auto
+    use:
+      - s1
+rules:
+  - MATCH,Parent
+`;
+  const aliasedSecSummary = parseConfigSummary(aliasedSectionKeyYaml);
+  const aliasedSecParent = aliasedSecSummary.groups.find((g) => g.name === "Parent");
+  assert.equal(aliasedSecParent?.autoSyncTargetIndex, null);
+  assert.equal(aliasedSecParent?.autoSyncBlockedReason, "protected");
 });
 
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
