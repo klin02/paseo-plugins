@@ -1609,3 +1609,121 @@ rules:
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("R19-H4: placeholder-collision password keeps getStateRpc, live projections, preview, and indexed saveRulesRpc aligned", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-clash-r19-"));
+  const configPath = join(dir, "config.yaml");
+  const mihomoBin = join(dir, "ok-mihomo");
+  await writeFile(mihomoBin, "#!/usr/bin/env sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
+
+  const ctrl = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "PUT" && url.startsWith("/configs")) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url === "/version") {
+      res.end(JSON.stringify({ version: "1.19.0", meta: true }));
+    } else if (url === "/configs") {
+      res.end(JSON.stringify({ mode: "rule", "mixed-port": 7890, "allow-lan": false }));
+    } else if (url === "/proxies") {
+      res.end(
+        JSON.stringify({
+          proxies: {
+            "abc.yaml": { type: "Socks5", alive: true, history: [{ delay: 25 }] },
+            G1: { type: "Selector", alive: true, now: "abc.yaml", all: ["abc.yaml"] },
+          },
+        }),
+      );
+    } else if (url === "/providers/proxies") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/providers/rules") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/rules") {
+      res.end(JSON.stringify({ rules: [] }));
+    } else {
+      res.end(JSON.stringify({}));
+    }
+  });
+
+  await new Promise<void>((resolve) => ctrl.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ctrl.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const yaml = `mixed-port: 7890
+mode: rule
+external-controller: 127.0.0.1:${port}
+secret: abc
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: "••••••••.yaml"
+  - name: abc.yaml
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+proxy-providers:
+  p:
+    type: file
+    path: abc.yaml
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: abc.yaml
+proxy-groups:
+  - name: G1
+    type: select
+    proxies:
+      - abc.yaml
+rules:
+  - MATCH,abc.yaml
+`;
+    await writeFile(configPath, yaml, { encoding: "utf8", mode: 0o600 });
+
+    const harness = createHarness(async () => ({
+      status: "ready",
+      revision: "r1",
+      values: { configPath, controllerUrl: "", secret: "", mihomoBinary: mihomoBin },
+    }));
+
+    const state = await harness.invoke<{
+      resolved: { revision: string };
+      groups: Array<{
+        live: { now: string | null; all: Array<{ name: string; masked: boolean }> } | null;
+      }>;
+      chains: Array<{ boundProxy: string; hops: Array<{ name: string; alive: boolean | null }> }>;
+      rules: Array<{ raw: string; editable: boolean }>;
+    }>(getStateRpc, {});
+
+    const serialized = JSON.stringify(state);
+    assert.ok(!serialized.includes("abc.yaml"));
+    assert.ok(!serialized.includes("••••••••.yaml"));
+    assert.equal(state.chains[0].boundProxy, "••••••••");
+    assert.equal(state.groups[0].live?.now, "••••••••");
+    assert.equal(state.groups[0].live?.all[0].name, "••••••••");
+    assert.equal(state.rules[0].raw, "MATCH,••••••••");
+    assert.equal(state.rules[0].editable, false);
+
+    const preview = await harness.invoke<{ yaml: string }>(getRawYamlRpc, {});
+    assert.ok(!preview.yaml.includes("abc.yaml"));
+    assert.ok(!preview.yaml.includes("••••••••.yaml"));
+
+    await harness.invoke(saveRulesRpc, {
+      revision: state.resolved.revision,
+      rules: ["DOMAIN,example.com,DIRECT", state.rules[0].raw],
+      sourceIndices: [null, 0],
+    });
+    const afterDisk = await readFile(configPath, "utf8");
+    assert.ok(afterDisk.includes("- MATCH,abc.yaml"));
+  } finally {
+    ctrl.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

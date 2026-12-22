@@ -2406,6 +2406,169 @@ rules:
   assert.ok(elapsedMs < 2000, `expected linear path sanitization, took ${elapsedMs}ms`);
 });
 
+test("R19-H1, R19-H2, R19-H3, R19-H4 & R19-M1: shared URL+secret anchors, unmasked scheduled scalars, equal-length overlapping derived paths, placeholder-collision rule round-trip, and dense overlap scaling", () => {
+  // R19-H1: shared URL+secret anchor with internal space masks both verbatim and extended URLs without breaking scheme matching
+  const sharedUrlSecretYaml = `mixed-port: 7890
+proxy-providers:
+  p:
+    type: http
+    url: &subscription "https://example.org/sub/private folder?token=R19_TOKEN"
+secret: *subscription
+rules:
+  - MATCH,DIRECT
+`;
+  const diagVerbatim = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed: https://example.org/sub/private folder?token=R19_TOKEN and https://other.example/sub?token=OTHER_TOK_R19"',
+    sharedUrlSecretYaml,
+  );
+  assert.ok(!diagVerbatim.includes("R19_TOKEN"));
+  assert.ok(!diagVerbatim.includes("OTHER_TOK_R19"));
+  assert.ok(!diagVerbatim.includes("private folder"));
+  assert.ok(!diagVerbatim.includes("example.org"));
+
+  // R19-H2: allowlisted URL scalar matching an independent secret is fully reconciled in preview & listener summary
+  const allowlistedUrlSecretYaml = `mixed-port: 7890
+secret: https://example.org/sub
+proxy-providers:
+  p:
+    type: http
+    url: &u https://example.org/sub
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: *u
+rules:
+  - MATCH,DIRECT
+`;
+  const allowlistedSummary = parseConfigSummary(allowlistedUrlSecretYaml);
+  assert.equal(allowlistedSummary.listeners[0].proxy, "••••••••");
+  const allowlistedPreview = maskYamlSecrets(allowlistedUrlSecretYaml);
+  assert.ok(!allowlistedPreview.includes("https://example.org/sub"));
+
+  // R19-H3: equal-length overlapping derived paths (`xyz/abc` & `abc.yml`) produce identical order-independent masks
+  const makeEqualLenOverlapYaml = (reverseOrder: boolean) => {
+    const provBlock = reverseOrder
+      ? `  p2:
+    type: file
+    path: abc.yml
+  p1:
+    type: file
+    path: xyz/abc`
+      : `  p1:
+    type: file
+    path: xyz/abc
+  p2:
+    type: file
+    path: abc.yml`;
+    return `mixed-port: 7890
+secret: xyz
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: abc
+proxy-providers:
+${provBlock}
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: xyz/abc.yml
+rules:
+  - MATCH,xyz/abc.yml
+`;
+  };
+  const forwardSummary = parseConfigSummary(makeEqualLenOverlapYaml(false));
+  const reverseSummary = parseConfigSummary(makeEqualLenOverlapYaml(true));
+  assert.equal(forwardSummary.rules[0].raw, "MATCH,••••••••");
+  assert.equal(reverseSummary.rules[0].raw, "MATCH,••••••••");
+  assert.equal(forwardSummary.listeners[0].proxy, "••••••••");
+  assert.equal(reverseSummary.listeners[0].proxy, "••••••••");
+  for (const rev of [false, true]) {
+    const yaml = makeEqualLenOverlapYaml(rev);
+    const preview = maskYamlSecrets(yaml);
+    assert.ok(!preview.includes("xyz"));
+    assert.ok(!preview.includes("abc"));
+    const reordered = mutateRules(
+      yaml,
+      ["DOMAIN,example.com,DIRECT", "MATCH,••••••••"],
+      [null, 0],
+    );
+    assert.ok(reordered.includes("- MATCH,xyz/abc.yml"));
+  }
+
+  // R19-H4: placeholder-collision password (`••••••••.yaml`) keeps preview, summary, chains, and mutateRules aligned
+  const placeholderCollisionYaml = `mixed-port: 7890
+secret: abc
+proxies:
+  - name: P1
+    type: socks5
+    server: 198.51.100.1
+    port: 1080
+    password: "••••••••.yaml"
+  - name: abc.yaml
+    type: socks5
+    server: 198.51.100.2
+    port: 1081
+proxy-providers:
+  p:
+    type: file
+    path: abc.yaml
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    proxy: abc.yaml
+rules:
+  - MATCH,abc.yaml
+`;
+  const pcSummary = parseConfigSummary(placeholderCollisionYaml);
+  const pcPreview = maskYamlSecrets(placeholderCollisionYaml);
+  assert.equal(pcSummary.providers[0].path, "••••••••");
+  assert.equal(pcSummary.proxies[1].name, "••••••••");
+  assert.equal(pcSummary.listeners[0].proxy, "••••••••");
+  assert.equal(pcSummary.rules[0].raw, "MATCH,••••••••");
+  assert.equal(pcSummary.rules[0].editable, false);
+  assert.ok(!pcPreview.includes("••••••••.yaml"));
+  assert.ok(!pcPreview.includes("abc.yaml"));
+  const pcChains = buildChainSummaries(pcSummary, { "abc.yaml": { alive: true } });
+  assert.equal(pcChains[0].boundProxy, "••••••••");
+  assert.equal(pcChains[0].hops[1].name, "••••••••");
+  const pcReordered = mutateRules(
+    placeholderCollisionYaml,
+    ["DOMAIN,example.com,DIRECT", pcSummary.rules[0].raw],
+    [null, 0],
+  );
+  assert.ok(pcReordered.includes("- MATCH,abc.yaml"));
+
+  // R19-M1: dense overlapping matches (32,768 'a's x 256 credentials of length 4..259) complete quickly with bounded O(L) storage
+  const densePath = "a".repeat(32768);
+  const denseCreds = Array.from(
+    { length: 256 },
+    (_, i) => `  - name: P${i}\n    type: socks5\n    server: 198.51.100.1\n    port: ${1080 + i}\n    password: ${"a".repeat(4 + i)}`,
+  ).join("\n");
+  const denseYaml = `mixed-port: 7890
+proxies:
+${denseCreds}
+proxy-providers:
+  dense:
+    type: file
+    path: ${densePath}
+rules:
+  - MATCH,DIRECT
+`;
+  const denseStart = Date.now();
+  const denseSummary = parseConfigSummary(denseYaml);
+  const denseMs = Date.now() - denseStart;
+  assert.equal(denseSummary.providers[0].path, "••••••••");
+  assert.ok(denseMs < 3000, `expected bounded-memory dense overlap sanitization, took ${denseMs}ms`);
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890

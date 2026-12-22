@@ -536,7 +536,7 @@ export function parseConfigSummary(
         type: asString(obj["type"], "http"),
         urlMasked: maskUrl(url),
         hasUrl: Boolean(rawUrl.trim()),
-        path: sanitizeProviderPath(asString(obj["path"], ""), redactedValues),
+        path: asString(obj["path"], ""),
         interval: asNumberOrNull(obj["interval"]),
         filter: asString(obj["filter"], ""),
         excludeFilter: asString(obj["exclude-filter"], ""),
@@ -565,7 +565,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
+      const displayName = name || sanitizeTextWithRedactions(rawName, redactedValues);
       const type = asString(obj["type"], "socks5");
       rawTopologyProxies.push({
         index,
@@ -610,7 +610,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
+      const displayName = name || sanitizeTextWithRedactions(rawName, redactedValues);
       const type = asString(obj["type"], "mixed");
       rawTopologyListeners.push({
         index,
@@ -651,7 +651,7 @@ export function parseConfigSummary(
       const rawName = asString(rawObj["name"]) || asString(obj["name"]);
       const name = asString(obj["name"]);
       const nameMasked = name !== rawName || redactedValues.has(rawName);
-      const displayName = sanitizeTextWithRedactions(name || rawName, redactedValues);
+      const displayName = name || sanitizeTextWithRedactions(rawName, redactedValues);
       const type = asString(obj["type"], "select");
       const groupUrl = asString(obj["url"], "");
       const use = asStringArray(obj["use"]);
@@ -772,17 +772,18 @@ export function parseConfigSummary(
     };
   });
 
-  // R10-H3 & R11-H1: Redact entity-aware rule references (including short 1-3 char secret names)
-  // consistently with masked YAML previews and force any redacted rule read-only.
+  // R10-H3, R11-H1 & R19-H4: Project canonical Pass-3 redacted rules directly without re-running
+  // secondary redaction passes that could diverge from `mutateRules()` on placeholder collisions.
   const rulesArr = (Array.isArray(data["rules"]) ? data["rules"] : [])
     .map((entry) => asString(entry))
     .filter((line) => line.trim().length > 0);
   const rules = rawRulesList.map((rawRule, idx) => {
-    const astRedactedRule = rulesArr[idx] ?? rawRule;
-    const entityRedacted = redactRuleStringByEntities(astRedactedRule, redactedValues);
-    const displayRule = entityRedacted.text;
+    const displayRule =
+      rulesArr[idx] !== undefined
+        ? rulesArr[idx]
+        : redactRuleStringByEntities(rawRule, redactedValues).text;
     const parsed = parseRuleString(displayRule, idx);
-    if (displayRule !== rawRule || entityRedacted.masked) {
+    if (displayRule !== rawRule) {
       return { ...parsed, editable: false };
     }
     return parsed;
@@ -811,7 +812,7 @@ export function parseConfigSummary(
         format: asString(obj["format"], "yaml"),
         urlMasked: maskUrl(url),
         hasUrl: Boolean(rawUrl.trim()),
-        path: sanitizeProviderPath(asString(obj["path"], ""), redactedValues),
+        path: asString(obj["path"], ""),
         interval: asNumberOrNull(obj["interval"]),
       };
     });
@@ -953,11 +954,13 @@ const REDACT_PRIORITY: Record<RedactMode, number> = {
 
 interface RedactionPlan {
   scalars: Map<Scalar, RedactMode>;
+  urlScalars: Set<Scalar>;
   replacements: Array<() => void>;
 }
 
 function scheduleScalarRedaction(plan: RedactionPlan, node: Scalar, mode: RedactMode): void {
   if (node.value == null || String(node.value) === "") return;
+  if (mode === "url") plan.urlScalars.add(node);
   const existing = plan.scalars.get(node);
   if (!existing || REDACT_PRIORITY[mode] > REDACT_PRIORITY[existing]) {
     plan.scalars.set(node, mode);
@@ -1489,6 +1492,146 @@ function collectResolvedMapEntries(
   return [...sectionEntries.entries()].map(([rawName, valueNode]) => ({ rawName, valueNode }));
 }
 
+/**
+ * R19-H3 & R19-M1: Bounded-memory (O(L) Int32Array), order-independent interval-union redaction
+ * over the untouched input string. Avoids O(K * L) interval-object allocation and sorting while
+ * guaranteeing overlapping equal-length or multi-segment credentials mask their combined coverage.
+ */
+function applyBoundedIntervalRedactions(
+  text: string,
+  redactedValues: ReadonlyMap<string, string>,
+  opts: {
+    includeSlashKeysUnder4?: boolean;
+    skipPureBulletKeys?: boolean;
+    seedSpans?: (recordSpan: (start: number, end: number, replacement: string) => void) => void;
+  } = {},
+): string {
+  const L = text.length;
+  if (L === 0 || redactedValues.size === 0) return text;
+
+  const maxEnd = new Int32Array(L);
+  const exactRep = new Map<number, string>();
+  let anyRecorded = false;
+
+  const recordSpan = (start: number, end: number, replacement: string): void => {
+    if (start < 0 || end <= start || start >= L) return;
+    const clampedEnd = end > L ? L : end;
+    anyRecorded = true;
+    const prevEnd = maxEnd[start];
+    if (clampedEnd > prevEnd) {
+      maxEnd[start] = clampedEnd;
+      if (prevEnd > 0 || replacement === "••••••••") {
+        exactRep.delete(start);
+      } else {
+        exactRep.set(start, replacement);
+      }
+    } else if (clampedEnd === prevEnd) {
+      const prevRep = exactRep.get(start) ?? "••••••••";
+      if (prevRep !== replacement) {
+        exactRep.delete(start);
+      }
+    } else if (exactRep.has(start)) {
+      exactRep.delete(start);
+    }
+  };
+
+  if (opts.seedSpans) {
+    opts.seedSpans(recordSpan);
+  }
+
+  // Process longer keys first so full-mask horizon skipping avoids redundant scanning on dense matches.
+  const entries = [...redactedValues.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [key, masked] of entries) {
+    if (!key) continue;
+    if (opts.skipPureBulletKeys && /^•+$/.test(key)) continue;
+    const kLen = key.length;
+    if (kLen > L) continue;
+    if (kLen < 4 && !(opts.includeSlashKeysUnder4 && (key.includes("/") || key.includes("\\")))) {
+      continue;
+    }
+
+    if (masked === "••••••••") {
+      let fullMaskHorizon = 0;
+      let scanCursor = 0;
+      let pos = 0;
+      while (pos <= L - kLen) {
+        while (scanCursor <= pos || scanCursor < fullMaskHorizon) {
+          const me = maxEnd[scanCursor];
+          if (me > fullMaskHorizon && (scanCursor < fullMaskHorizon || !exactRep.has(scanCursor))) {
+            fullMaskHorizon = me;
+          }
+          scanCursor += 1;
+        }
+        if (fullMaskHorizon >= pos + kLen) {
+          pos = fullMaskHorizon - kLen + 1;
+          continue;
+        }
+        const idx = text.indexOf(key, pos);
+        if (idx === -1) break;
+        while (scanCursor <= idx || scanCursor < fullMaskHorizon) {
+          const me = maxEnd[scanCursor];
+          if (me > fullMaskHorizon && (scanCursor < fullMaskHorizon || !exactRep.has(scanCursor))) {
+            fullMaskHorizon = me;
+          }
+          scanCursor += 1;
+        }
+        const end = idx + kLen;
+        if (fullMaskHorizon < end) {
+          recordSpan(idx, end, masked);
+          if (end > fullMaskHorizon && !exactRep.has(idx)) {
+            fullMaskHorizon = end;
+          }
+        }
+        pos = idx + 1;
+      }
+    } else {
+      let pos = 0;
+      while (pos <= L - kLen) {
+        const idx = text.indexOf(key, pos);
+        if (idx === -1) break;
+        recordSpan(idx, idx + kLen, masked);
+        pos = idx + 1;
+      }
+    }
+  }
+
+  if (!anyRecorded) return text;
+
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < L) {
+    const firstEnd = maxEnd[i];
+    if (firstEnd <= i) {
+      i += 1;
+      continue;
+    }
+    const curStart = i;
+    let curEnd = firstEnd;
+    const curRep = exactRep.get(i) ?? "••••••••";
+    let mergedMultiple = false;
+    let j = curStart + 1;
+    while (j < curEnd) {
+      const nextEnd = maxEnd[j];
+      if (nextEnd > j) {
+        if (nextEnd > curEnd) {
+          curEnd = nextEnd;
+          mergedMultiple = true;
+        } else if (curRep !== "••••••••") {
+          mergedMultiple = true;
+        }
+      }
+      j += 1;
+    }
+    if (curStart > cursor) out += text.slice(cursor, curStart);
+    out += mergedMultiple ? "••••••••" : curRep;
+    cursor = curEnd;
+    i = curEnd;
+  }
+  if (cursor < L) out += text.slice(cursor);
+  return out;
+}
+
 export function sanitizeTextWithRedactions(
   value: string,
   redactedValues: ReadonlyMap<string, string>,
@@ -1496,14 +1639,7 @@ export function sanitizeTextWithRedactions(
   if (!value || redactedValues.size === 0) return value;
   const exact = redactedValues.get(value);
   if (exact !== undefined) return exact;
-  let out = value;
-  const sorted = [...redactedValues.entries()].sort((a, b) => b[0].length - a[0].length);
-  for (const [original, masked] of sorted) {
-    if (original.length >= 4 && out.includes(original)) {
-      out = out.split(original).join(masked);
-    }
-  }
-  return out;
+  return applyBoundedIntervalRedactions(value, redactedValues);
 }
 
 /**
@@ -1576,11 +1712,10 @@ function isProtectedProviderRef(
 }
 
 /**
- * R13-H3, R14-H3, R15-H2, R16-H2, R17-H2, R18-H2 & R18-M1: Sanitize provider and rule-provider
- * cache paths across every filename shape emitted by `generateSafeProviderPath()`.
- * Collects structural filename/stem intervals and generic credential/multi-segment intervals
- * against the UNTOUCHED original path in linear time (O(K * L)), merges all overlapping intervals
- * into their combined coverage, and reconstructs the path in a single pass.
+ * R13-H3, R14-H3, R15-H2, R16-H2, R17-H2, R18-H2, R18-M1, R19-H4 & R19-M1: Sanitize provider and
+ * rule-provider cache paths across every filename shape emitted by `generateSafeProviderPath()`.
+ * Uses bounded O(L) interval-union coverage over the untouched original path and finalizes
+ * placeholder collisions (e.g. a credential equal to `••••••••.yaml`) against `redactedValues`.
  */
 export function sanitizeProviderPath(
   pathVal: string,
@@ -1591,116 +1726,67 @@ export function sanitizeProviderPath(
   const exactWhole = redactedValues.get(pathVal);
   if (exactWhole !== undefined) return exactWhole;
 
-  interface SpanMask {
-    start: number;
-    end: number;
-    replacement: string;
-  }
-  const intervals: SpanMask[] = [];
-
-  // 1) Structural single-segment / filename-stem classification on the untouched path (O(L)).
-  let segStart = 0;
-  for (let i = 0; i <= pathVal.length; i += 1) {
-    const ch = i < pathVal.length ? pathVal[i] : "/";
-    if (ch !== "/" && ch !== "\\") continue;
-    const segEnd = i;
-    if (segEnd > segStart) {
-      const seg = pathVal.slice(segStart, segEnd);
-      const exactSeg = redactedValues.get(seg);
-      if (exactSeg !== undefined) {
-        intervals.push({ start: segStart, end: segEnd, replacement: exactSeg });
-      } else {
-        const dotIdx = seg.lastIndexOf(".");
-        const stem = dotIdx > 0 ? seg.slice(0, dotIdx) : seg;
-        const stemEnd = segStart + stem.length;
-        const exactStem = redactedValues.get(stem);
-        if (exactStem !== undefined) {
-          intervals.push({ start: segStart, end: stemEnd, replacement: exactStem });
-        } else {
-          const counterMatch = /^(.+)-(\d+)$/.exec(stem);
-          const baseSlug = counterMatch ? counterMatch[1] : stem;
-          const baseEnd = segStart + baseSlug.length;
-          // R16-H2: Exact match on complete pre-counter stem takes precedence over prefix+hash split.
-          const exactBase = counterMatch ? redactedValues.get(baseSlug) : undefined;
-          if (exactBase !== undefined) {
-            intervals.push({ start: segStart, end: baseEnd, replacement: exactBase });
+  const reconstructed = applyBoundedIntervalRedactions(pathVal, redactedValues, {
+    includeSlashKeysUnder4: true,
+    seedSpans: (recordSpan) => {
+      let segStart = 0;
+      for (let i = 0; i <= pathVal.length; i += 1) {
+        const ch = i < pathVal.length ? pathVal[i] : "/";
+        if (ch !== "/" && ch !== "\\") continue;
+        const segEnd = i;
+        if (segEnd > segStart) {
+          const seg = pathVal.slice(segStart, segEnd);
+          const exactSeg = redactedValues.get(seg);
+          if (exactSeg !== undefined) {
+            recordSpan(segStart, segEnd, exactSeg);
           } else {
-            const hashMatch = /^(.+)-([0-9a-f]{8})$/i.exec(baseSlug);
-            if (hashMatch) {
-              const prefix = hashMatch[1];
-              const hash = hashMatch[2];
-              const prefixMask = redactedValues.get(prefix);
-              if (prefixMask !== undefined) {
-                intervals.push({
-                  start: segStart,
-                  end: segStart + prefix.length,
-                  replacement: prefixMask,
-                });
-              }
-              const hashMask = redactedValues.get(hash);
-              if (hashMask !== undefined) {
-                intervals.push({
-                  start: segStart + prefix.length + 1,
-                  end: baseEnd,
-                  replacement: hashMask,
-                });
+            const dotIdx = seg.lastIndexOf(".");
+            const stem = dotIdx > 0 ? seg.slice(0, dotIdx) : seg;
+            const stemEnd = segStart + stem.length;
+            const exactStem = redactedValues.get(stem);
+            if (exactStem !== undefined) {
+              recordSpan(segStart, stemEnd, exactStem);
+            } else {
+              const counterMatch = /^(.+)-(\d+)$/.exec(stem);
+              const baseSlug = counterMatch ? counterMatch[1] : stem;
+              const baseEnd = segStart + baseSlug.length;
+              // R16-H2: Exact match on complete pre-counter stem takes precedence over prefix+hash split.
+              const exactBase = counterMatch ? redactedValues.get(baseSlug) : undefined;
+              if (exactBase !== undefined) {
+                recordSpan(segStart, baseEnd, exactBase);
+              } else {
+                const hashMatch = /^(.+)-([0-9a-f]{8})$/i.exec(baseSlug);
+                if (hashMatch) {
+                  const prefix = hashMatch[1];
+                  const hash = hashMatch[2];
+                  const prefixMask = redactedValues.get(prefix);
+                  if (prefixMask !== undefined) {
+                    recordSpan(segStart, segStart + prefix.length, prefixMask);
+                  }
+                  const hashMask = redactedValues.get(hash);
+                  if (hashMask !== undefined) {
+                    recordSpan(segStart + prefix.length + 1, baseEnd, hashMask);
+                  }
+                }
               }
             }
           }
         }
+        segStart = i + 1;
       }
-    }
-    segStart = i + 1;
-  }
+    },
+  });
 
-  // 2) Generic substring & multi-segment matches against the untouched path (O(K * L)).
-  for (const [key, masked] of redactedValues.entries()) {
-    if (!key) continue;
-    if (key.length < 4 && !key.includes("/") && !key.includes("\\")) continue;
-    let pos = 0;
-    while (pos <= pathVal.length - key.length) {
-      const idx = pathVal.indexOf(key, pos);
-      if (idx === -1) break;
-      intervals.push({ start: idx, end: idx + key.length, replacement: masked });
-      pos = idx + 1;
-    }
+  if (reconstructed === pathVal) return reconstructed;
+  // R19-H4: Reconcile reconstructed path against non-bullet credential keys (e.g. `••••••••.yaml`).
+  if (!/^•+$/.test(reconstructed)) {
+    const exactPost = redactedValues.get(reconstructed);
+    if (exactPost !== undefined) return exactPost;
   }
-
-  if (intervals.length === 0) return pathVal;
-
-  // 3) Sort by start asc, end desc and merge overlapping intervals into their combined coverage.
-  intervals.sort((a, b) => a.start - b.start || b.end - a.end);
-  const merged: SpanMask[] = [];
-  for (const span of intervals) {
-    const prev = merged[merged.length - 1];
-    if (!prev || span.start >= prev.end) {
-      merged.push({ ...span });
-      continue;
-    }
-    if (
-      span.start === prev.start &&
-      span.end === prev.end &&
-      span.replacement === prev.replacement
-    ) {
-      continue;
-    }
-    if (span.end <= prev.end && prev.replacement === "••••••••") {
-      continue;
-    }
-    prev.end = Math.max(prev.end, span.end);
-    prev.replacement = "••••••••";
-  }
-
-  // 4) Reconstruct masked path in a single pass.
-  let out = "";
-  let cursor = 0;
-  for (const span of merged) {
-    if (span.start > cursor) out += pathVal.slice(cursor, span.start);
-    out += span.replacement;
-    cursor = span.end;
-  }
-  if (cursor < pathVal.length) out += pathVal.slice(cursor);
-  return out;
+  return applyBoundedIntervalRedactions(reconstructed, redactedValues, {
+    includeSlashKeysUnder4: true,
+    skipPureBulletKeys: true,
+  });
 }
 
 function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolean {
@@ -1716,15 +1802,14 @@ function isCompleteHttpUrlForEarlyMask(original: string, masked: string): boolea
 }
 
 /**
- * R13-H4, R14-H4, R15-H1, R16-H1, R17-H1 & R18-H1: Sanitize subprocess validator (`mihomo -t`)
- * stdout/stderr by:
- * 1) applying ONLY entries originally classified as `mode === "url"` that are ALSO valid, complete
- *    HTTP(S) URLs whose masked output preserves the HTTP(S) scheme (including complete URLs with
- *    internal whitespace such as `/sub/private folder?token=...`, while excluding URL-shaped
- *    credentials like `secret: "https://"` and incomplete URL values like `url: https`),
- * 2) masking any remaining URLs with balanced-parenthesis boundary detection BEFORE arbitrary
- *    credential or incomplete-URL replacements can break `https://` scheme recognition, and
- * 3) applying full credential and short-secret sanitization unconditionally.
+ * R13-H4, R14-H4, R15-H1, R16-H1, R17-H1, R18-H1 & R19-H1: Sanitize subprocess validator
+ * (`mihomo -t`) stdout/stderr by:
+ * 1) early-masking complete HTTP(S) URLs with URL provenance (`plan.urlScalars`) using their
+ *    scheme-preserving `maskUrl()` form so spaced URLs and shared URL+secret anchors cannot be
+ *    split by the generic URL regex while incomplete values like `url: https` remain deferred,
+ * 2) masking any remaining non-verbatim URLs with balanced-parenthesis boundary detection, and
+ * 3) applying strongest credential redaction (including upgrading promoted URL+secret anchors
+ *    from their `maskUrl()` intermediate form to `••••••••`) and unconditional short-secret checks.
  */
 export function sanitizeDiagnosticsForYaml(
   message: string,
@@ -1754,15 +1839,34 @@ export function sanitizeDiagnosticsForYaml(
             : mode === "colon"
               ? maskColonCredential(original)
               : "••••••••";
-        if (masked === original) continue;
-        redactionMap.set(original, masked);
-        if (mode === "url" && isCompleteHttpUrlForEarlyMask(original, masked)) {
-          urlOnlyRedactions.set(original, masked);
-          const trimmed = original.trim();
-          if (trimmed !== original && trimmed !== masked) {
-            urlOnlyRedactions.set(trimmed, masked);
+        const hasUrlProvenance = plan.urlScalars.has(scalar);
+        const urlSafeMask = hasUrlProvenance ? maskUrl(original) : "";
+        const isCompleteKnownUrl =
+          hasUrlProvenance && isCompleteHttpUrlForEarlyMask(original, urlSafeMask);
+
+        if (masked !== original) {
+          const existing = redactionMap.get(original);
+          if (!existing || masked === "••••••••") {
+            redactionMap.set(original, masked);
           }
-        } else {
+        }
+        if (isCompleteKnownUrl) {
+          if (urlSafeMask !== original) {
+            urlOnlyRedactions.set(original, urlSafeMask);
+            const trimmed = original.trim();
+            if (trimmed !== original && trimmed !== urlSafeMask) {
+              urlOnlyRedactions.set(trimmed, urlSafeMask);
+            }
+          }
+          if (mode !== "url") {
+            // R19-H1: Shared URL+credential anchor was early-masked with `urlSafeMask` to keep
+            // Step 2 scheme boundaries intact; upgrade that intermediate form in Step 3.
+            if (urlSafeMask && urlSafeMask !== masked) {
+              redactionMap.set(urlSafeMask, masked);
+            }
+            explicitSecrets.push(original);
+          }
+        } else if (masked !== original) {
           explicitSecrets.push(original);
         }
       }
@@ -1903,6 +2007,12 @@ export function redactRuleStringByEntities(
   }
 
   const nextText = `${lead}${nextParts.join(",")}${trail}`;
+  if (nextText !== rawRule && !/^•+$/.test(nextText)) {
+    const exactPost = redactedValues.get(nextText);
+    if (exactPost !== undefined) {
+      return { text: exactPost, masked: true };
+    }
+  }
   return { text: nextText, masked: nextText !== rawRule };
 }
 
@@ -1912,6 +2022,7 @@ function buildRedactionPlan(
 ): RedactionPlan {
   const plan: RedactionPlan = {
     scalars: new Map(),
+    urlScalars: new Set(),
     replacements: [],
   };
   if (!doc.contents) return plan;
@@ -1931,19 +2042,21 @@ function buildRedactionPlan(
 }
 
 /**
- * Non-mutating helper (R8-H1, R17-H3 & R18-H3) to compute the exact canonical original->masked
- * map—sharing the identical fixpoint derivation used by `applyTwoPassRedaction()`—for sanitizing
- * public error diagnostics, rule round-trip restoration, and placeholder-collision checks without
- * mutating an editable AST.
+ * R19-H2: Compute Pass-2 reconciled base redactions & per-scalar Pass-2 outputs using strongest-mode
+ * precedence so an allowlisted URL scalar sharing text with a `secret:` scalar is reconciled to
+ * `••••••••` and unmasked scheduled scalars are never skipped by Pass 3.
  */
-function computeRedactionMap(
-  doc: Document.Parsed,
+function buildReconciledPass2State(
+  plan: RedactionPlan,
   extraRedactions?: ReadonlyMap<string, string>,
-): Map<string, string> {
-  const containers = collectContainerContexts(doc);
-  const referenceTargets = captureReferenceTargets(doc, containers);
-  const plan = buildRedactionPlan(doc, containers);
+): {
+  redactedValues: Map<string, string>;
+  scalarPass2Values: Map<Scalar, string>;
+  fullyRedactedScalars: Set<Scalar>;
+} {
   const redactedValues = new Map<string, string>();
+  const keyStrength = new Map<string, number>();
+
   for (const [scalar, mode] of plan.scalars.entries()) {
     if (scalar.value == null || String(scalar.value) === "") continue;
     const original = String(scalar.value);
@@ -1954,20 +2067,76 @@ function computeRedactionMap(
           ? maskColonCredential(original)
           : "••••••••";
     if (masked !== original) {
-      redactedValues.set(original, masked);
+      const strength = REDACT_PRIORITY[mode];
+      const prevStrength = keyStrength.get(original) ?? 0;
+      if (strength >= prevStrength) {
+        redactedValues.set(original, masked);
+        keyStrength.set(original, strength);
+      }
     }
   }
   if (extraRedactions) {
     for (const [original, masked] of extraRedactions.entries()) {
-      if (original && masked !== original && !redactedValues.has(original)) {
+      if (!original || masked === original) continue;
+      const strength = masked === "••••••••" ? REDACT_PRIORITY.secret : REDACT_PRIORITY.colon;
+      const prevStrength = keyStrength.get(original) ?? 0;
+      if (strength >= prevStrength) {
         redactedValues.set(original, masked);
+        keyStrength.set(original, strength);
       }
     }
   }
+
+  const scalarPass2Values = new Map<Scalar, string>();
+  const fullyRedactedScalars = new Set<Scalar>();
+  for (const [scalar, mode] of plan.scalars.entries()) {
+    if (scalar.value == null || String(scalar.value) === "") continue;
+    const original = String(scalar.value);
+    const modeMasked =
+      mode === "url"
+        ? maskUrl(original)
+        : mode === "colon"
+          ? maskColonCredential(original)
+          : "••••••••";
+    const reconciled = redactedValues.get(original) ?? modeMasked;
+    const finalPass2 =
+      reconciled === "••••••••"
+        ? reconciled
+        : applyBoundedIntervalRedactions(reconciled, redactedValues, {
+            skipPureBulletKeys: true,
+          });
+    if (finalPass2 !== original) {
+      scalarPass2Values.set(scalar, finalPass2);
+    }
+    if (finalPass2 === "••••••••") {
+      fullyRedactedScalars.add(scalar);
+    }
+  }
+
+  return { redactedValues, scalarPass2Values, fullyRedactedScalars };
+}
+
+/**
+ * Non-mutating helper (R8-H1, R17-H3, R18-H3 & R19-H2) to compute the exact canonical
+ * original->masked map—sharing the identical Pass-2 reconciliation and Pass-3 fixpoint derivation
+ * used by `applyTwoPassRedaction()`—without mutating an editable AST.
+ */
+function computeRedactionMap(
+  doc: Document.Parsed,
+  extraRedactions?: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const containers = collectContainerContexts(doc);
+  const referenceTargets = captureReferenceTargets(doc, containers);
+  const plan = buildRedactionPlan(doc, containers);
+  const { redactedValues, scalarPass2Values, fullyRedactedScalars } = buildReconciledPass2State(
+    plan,
+    extraRedactions,
+  );
   deriveCanonicalReferenceRedactions(
     referenceTargets,
     redactedValues,
-    new Set(plan.scalars.keys()),
+    fullyRedactedScalars,
+    scalarPass2Values,
   );
   return redactedValues;
 }
@@ -2116,16 +2285,19 @@ function deriveCanonicalReferenceRedactions(
   targets: CapturedReferenceTargets,
   redactedValues: Map<string, string>,
   skipScalars?: ReadonlySet<Scalar>,
+  scalarBaseOverrides?: ReadonlyMap<Scalar, string>,
 ): Map<Scalar, string> {
   const pendingScalarUpdates = new Map<Scalar, string>();
   if (redactedValues.size === 0) return pendingScalarUpdates;
+  const readBase = (scalar: Scalar): string =>
+    pendingScalarUpdates.get(scalar) ?? scalarBaseOverrides?.get(scalar) ?? String(scalar.value);
 
   // 1) Structural path redactions stabilized to a canonical fixpoint (protecting base Pass-2 keys).
   const baseKeys = new Set<string>(redactedValues.keys());
   const pathOriginals = new Map<Scalar, string>();
   for (const scalar of targets.pathScalars) {
     if (skipScalars?.has(scalar) || scalar.value == null) continue;
-    pathOriginals.set(scalar, String(scalar.value));
+    pathOriginals.set(scalar, readBase(scalar));
   }
   const uniquePaths = [...new Set(pathOriginals.values())].filter((orig) => !baseKeys.has(orig));
   if (uniquePaths.length > 0) {
@@ -2159,8 +2331,7 @@ function deriveCanonicalReferenceRedactions(
   const ruleOriginals = new Map<Scalar, string>();
   for (const scalar of targets.ruleScalars) {
     if (skipScalars?.has(scalar) || scalar.value == null) continue;
-    const base = pendingScalarUpdates.get(scalar) ?? String(scalar.value);
-    ruleOriginals.set(scalar, base);
+    ruleOriginals.set(scalar, readBase(scalar));
   }
   const uniqueRules = [...new Set(ruleOriginals.values())].filter(
     (orig) => !keysAfterPaths.has(orig),
@@ -2194,7 +2365,7 @@ function deriveCanonicalReferenceRedactions(
   // 3) Entity reference scalars against the finalized canonical redaction map.
   for (const scalar of targets.entityScalars) {
     if (skipScalars?.has(scalar) || scalar.value == null) continue;
-    const base = pendingScalarUpdates.get(scalar) ?? String(scalar.value);
+    const base = readBase(scalar);
     const next = redactExactOrSubstringToken(base, redactedValues);
     if (next !== base) {
       pendingScalarUpdates.set(scalar, next);
@@ -2208,8 +2379,7 @@ function applyTwoPassRedaction(
   doc: Document.Parsed,
   extraRedactions?: ReadonlyMap<string, string>,
 ): Map<string, string> {
-  const redactedValues = new Map<string, string>();
-  if (!doc.contents) return redactedValues;
+  if (!doc.contents) return new Map<string, string>();
 
   // Pass 1: classify all keys, reference target scalars, and redaction targets against the untouched AST
   // so mutating an anchored scalar cannot alter classification of later alias keys.
@@ -2217,38 +2387,26 @@ function applyTwoPassRedaction(
   const referenceTargets = captureReferenceTargets(doc, containers);
   const plan = buildRedactionPlan(doc, containers);
 
-  // Pass 2: apply collected redactions and record original->masked mappings for live-state sanitization.
+  // Pass 2 (R19-H2): compute strongest-mode reconciled base redactions first, then apply to
+  // scheduled scalars so unmasked allowlisted URLs sharing a secret are fully reconciled.
   for (const replace of plan.replacements) {
     replace();
   }
-  for (const [scalar, mode] of plan.scalars.entries()) {
-    if (scalar.value == null || String(scalar.value) === "") continue;
-    const original = String(scalar.value);
-    const masked =
-      mode === "url"
-        ? maskUrl(original)
-        : mode === "colon"
-          ? maskColonCredential(original)
-          : "••••••••";
-    scalar.value = masked;
-    if (masked !== original) {
-      redactedValues.set(original, masked);
-    }
-  }
-  if (extraRedactions) {
-    for (const [original, masked] of extraRedactions.entries()) {
-      if (original && masked !== original && !redactedValues.has(original)) {
-        redactedValues.set(original, masked);
-      }
-    }
+  const { redactedValues, scalarPass2Values, fullyRedactedScalars } = buildReconciledPass2State(
+    plan,
+    extraRedactions,
+  );
+  for (const [scalar, nextVal] of scalarPass2Values.entries()) {
+    scalar.value = nextVal;
   }
 
-  // Pass 3 (R11-H1, R11-H2, R13-H1, R13-H2, R13-H3, R17-H3 & R18-H3): derive canonical
+  // Pass 3 (R11-H1, R11-H2, R13-H1, R13-H2, R13-H3, R17-H3, R18-H3 & R19-H2): derive canonical
   // path/rule/entity redactions and apply to pre-captured target scalars without re-resolving keys.
   const pendingScalarUpdates = deriveCanonicalReferenceRedactions(
     referenceTargets,
     redactedValues,
-    new Set(plan.scalars.keys()),
+    fullyRedactedScalars,
+    scalarPass2Values,
   );
   for (const [scalar, nextVal] of pendingScalarUpdates.entries()) {
     scalar.value = nextVal;
