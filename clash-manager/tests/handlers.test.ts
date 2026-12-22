@@ -29,6 +29,7 @@ import {
   upsertProviderRpc,
   upsertProxyRpc,
   upsertRuleProviderRpc,
+  validateYamlRpc,
 } from "../shared/contracts.ts";
 import { getWriteQueueDepth, waitForWriteQueueDepth } from "../server/apply.ts";
 import { computeRevision } from "../server/yaml-config.ts";
@@ -1246,6 +1247,126 @@ rules:
         const msg = err instanceof Error ? err.message : String(err);
         assert.ok(!msg.includes(secretName));
         assert.ok(msg.includes("••••••••"));
+        return true;
+      },
+    );
+  } finally {
+    ctrl.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("R13-H3 & R13-H4: cache path masking in getStateRpc and validator diagnostic sanitization", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-clash-r13-"));
+  const configPath = join(dir, "config.yaml");
+  const mihomoBin = join(dir, "echo-mihomo");
+  const extSecret = "EXT_SECRET_R13";
+  const urlToken = "SECRET_URL_TOK_R13";
+  await writeFile(
+    mihomoBin,
+    `#!/usr/bin/env sh
+echo "ok ${extSecret} https://example.org/sub/${urlToken}?token=${urlToken}"
+echo "err ${extSecret} https://example.org/sub/${urlToken}?token=${urlToken}" >&2
+if grep -q "FAIL_NOW" "$5"; then
+  exit 1
+fi
+exit 0
+`,
+    { encoding: "utf8", mode: 0o755 },
+  );
+
+  const ctrl = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "PUT" && url.startsWith("/configs")) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url === "/version") {
+      res.end(JSON.stringify({ version: "1.19.0", meta: true }));
+    } else if (url === "/configs") {
+      res.end(JSON.stringify({ mode: "rule", "mixed-port": 7890, "allow-lan": false }));
+    } else if (url === "/proxies") {
+      res.end(JSON.stringify({ proxies: {} }));
+    } else if (url === "/providers/proxies") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/providers/rules") {
+      res.end(JSON.stringify({ providers: {} }));
+    } else if (url === "/rules") {
+      res.end(JSON.stringify({ rules: [] }));
+    } else {
+      res.end(JSON.stringify({}));
+    }
+  });
+
+  await new Promise<void>((resolve) => ctrl.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ctrl.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const yaml = `mixed-port: 7890
+mode: rule
+external-controller: 127.0.0.1:${port}
+proxy-providers:
+  ${extSecret}:
+    type: http
+    url: https://example.org/sub/${urlToken}?token=${urlToken}
+    path: ./providers/${extSecret}.yaml
+rules:
+  - MATCH,DIRECT
+`;
+    await writeFile(configPath, yaml, { encoding: "utf8", mode: 0o600 });
+
+    const harness = createHarness(async () => ({
+      status: "ready",
+      revision: "r1",
+      values: { configPath, controllerUrl: "", secret: extSecret, mihomoBinary: mihomoBin },
+    }));
+
+    // R13-H3: generated cache path is masked in serialized getStateRpc output
+    const state = await harness.invoke<{ resolved: { revision: string } }>(getStateRpc, {});
+    assert.ok(!JSON.stringify(state).includes(extSecret));
+    assert.ok(!JSON.stringify(state).includes(urlToken));
+
+    // R13-H4: validateYamlRpc masks stdout/stderr on both success and failure
+    const valOk = await harness.invoke<{ ok: boolean; output: string }>(validateYamlRpc, {
+      yaml,
+    });
+    assert.equal(valOk.ok, true);
+    assert.ok(!valOk.output.includes(extSecret));
+    assert.ok(!valOk.output.includes(urlToken));
+
+    const valFail = await harness.invoke<{ ok: boolean; output: string }>(validateYamlRpc, {
+      yaml: `${yaml}# FAIL_NOW\n`,
+    });
+    assert.equal(valFail.ok, false);
+    assert.ok(!valFail.output.includes(extSecret));
+    assert.ok(!valFail.output.includes(urlToken));
+
+    // R13-H4: failing saveRawYamlRpc sanitizes validator stderr
+    await assert.rejects(
+      () =>
+        harness.invoke(saveRawYamlRpc, {
+          revision: state.resolved.revision,
+          yaml: `${yaml}# FAIL_NOW\n`,
+        }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes(extSecret));
+        assert.ok(!msg.includes(urlToken));
+        return true;
+      },
+    );
+
+    // R13-H4: failing reloadConfigRpc sanitizes validator stderr
+    await writeFile(configPath, `${yaml}# FAIL_NOW\n`, { encoding: "utf8", mode: 0o600 });
+    await assert.rejects(
+      () => harness.invoke(reloadConfigRpc, {}),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes(extSecret));
+        assert.ok(!msg.includes(urlToken));
         return true;
       },
     );

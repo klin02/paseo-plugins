@@ -1457,26 +1457,42 @@ export function ConfigTab({
             </View>
             <View style={{ gap: 6 }}>
               <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>关联订阅</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {state.providers
-                  .filter((p) => isSelectableEntityName(p.name, p.masked))
-                  .map((p) => (
-                    <Chip
-                      key={p.name}
-                      theme={theme}
-                      label={p.name}
-                      selected={groupDraft.use.includes(p.name)}
-                      onPress={() =>
-                        setGroupDraft((prev) => ({
-                          ...prev,
-                          use: prev.use.includes(p.name)
-                            ? prev.use.filter((x) => x !== p.name)
-                            : [...prev.use, p.name],
-                        }))
-                      }
-                    />
-                  ))}
-              </View>
+              {(() => {
+                const groupModalHasProtectedUse =
+                  Boolean(groupDraft.originalName) &&
+                  groupDraft.initialUse.some((u) => !isSelectableEntityName(u));
+                return (
+                  <>
+                    {groupModalHasProtectedUse ? (
+                      <Text style={{ color: c.statusWarning, fontSize: 11 }}>
+                        当前代理组包含脱敏或特殊命名订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
+                      </Text>
+                    ) : null}
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      {state.providers
+                        .filter((p) => isSelectableEntityName(p.name, p.masked))
+                        .map((p) => (
+                          <Chip
+                            key={p.name}
+                            theme={theme}
+                            label={p.name}
+                            selected={groupDraft.use.includes(p.name)}
+                            disabled={groupModalHasProtectedUse}
+                            onPress={() => {
+                              if (groupModalHasProtectedUse) return;
+                              setGroupDraft((prev) => ({
+                                ...prev,
+                                use: prev.use.includes(p.name)
+                                  ? prev.use.filter((x) => x !== p.name)
+                                  : [...prev.use, p.name],
+                              }));
+                            }}
+                          />
+                        ))}
+                    </View>
+                  </>
+                );
+              })()}
             </View>
             <View style={{ gap: 6 }}>
               <Field

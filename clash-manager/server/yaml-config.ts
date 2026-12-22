@@ -427,6 +427,54 @@ export function parseConfigSummary(
     .map((entry) => asString(entry))
     .filter((line) => line.trim().length > 0);
 
+  // R13-M1: Capture raw structural anchor/merge protection before redacting the AST so
+  // autoSyncBlockedReason classifies alias-backed children (e.g. `use: *sources`) as "protected".
+  const rawReferencedAnchors = collectReferencedAnchors(doc.contents);
+  const rawGroupsSectionNode = (() => {
+    for (const pair of (doc.contents as YAMLMap).items) {
+      if (isMergeKeyNode(pair.key)) continue;
+      const keyInfo = resolveKeyLabel(doc, pair.key);
+      if (keyInfo.known && keyInfo.text.toLowerCase() === "proxy-groups") {
+        return pair.value;
+      }
+    }
+    return undefined;
+  })();
+  const rootHasMerge = (() => {
+    try {
+      assertNoMergeInheritance(doc.contents as YAMLMap, "root");
+      return false;
+    } catch {
+      return true;
+    }
+  })();
+  const groupsSectionProtected = (() => {
+    if (rootHasMerge) return true;
+    if (rawGroupsSectionNode === undefined || rawGroupsSectionNode === null) return false;
+    if (isAlias(rawGroupsSectionNode) || !isSeq(rawGroupsSectionNode)) return true;
+    const anchor = (rawGroupsSectionNode as { anchor?: string }).anchor;
+    if (anchor && rawReferencedAnchors.has(anchor)) return true;
+    return false;
+  })();
+  const rawGroupsSeqForProtection = isSeq(rawGroupsSectionNode)
+    ? rawGroupsSectionNode
+    : null;
+  const rawGroupStructurallyProtected: boolean[] = rawGroupsList
+    .map((entry, rawIdx) => ({
+      hasName: Boolean(asString(asRecord(entry)["name"])),
+      item: rawGroupsSeqForProtection?.items[rawIdx],
+    }))
+    .filter(({ hasName }) => hasName)
+    .map(({ item }) => {
+      if (groupsSectionProtected || !isMap(item)) return true;
+      try {
+        assertNoSharedAnchors(item, rawReferencedAnchors, "proxy-group");
+        return false;
+      } catch {
+        return true;
+      }
+    });
+
   // R6-H2 & R11-H2: Project client-visible summary fields from the redacted AST (including literal
   // reference positions) so anchored or literal sensitive identities cannot leak through defaults.
   const redactedValues = applyTwoPassRedaction(doc, extraRedactions);
@@ -480,7 +528,7 @@ export function parseConfigSummary(
         type: asString(obj["type"], "http"),
         urlMasked: maskUrl(url),
         hasUrl: Boolean(rawUrl.trim()),
-        path: asString(obj["path"], ""),
+        path: sanitizeProviderPath(asString(obj["path"], ""), redactedValues),
         interval: asNumberOrNull(obj["interval"]),
         filter: asString(obj["filter"], ""),
         excludeFilter: asString(obj["exclude-filter"], ""),
@@ -667,6 +715,7 @@ export function parseConfigSummary(
     if (
       !child.editable ||
       child.masked ||
+      rawGroupStructurallyProtected[childIdx] === true ||
       rawChild.rawName !== rawChild.rawName.trim() ||
       rawChild.rawName.includes(",")
     ) {
@@ -717,7 +766,7 @@ export function parseConfigSummary(
         format: asString(obj["format"], "yaml"),
         urlMasked: maskUrl(url),
         hasUrl: Boolean(rawUrl.trim()),
-        path: asString(obj["path"], ""),
+        path: sanitizeProviderPath(asString(obj["path"], ""), redactedValues),
         interval: asNumberOrNull(obj["interval"]),
       };
     });
@@ -1448,6 +1497,88 @@ export function sanitizeControllerDiagnostic(
   return out;
 }
 
+/**
+ * R13-H3: Sanitize provider and rule-provider cache paths (including short 1-3 char secret
+ * provider names embedded in generated `./providers/<name>.yaml` or `<name>-<hash>.yaml` paths).
+ */
+export function sanitizeProviderPath(
+  pathVal: string,
+  redactedValues: ReadonlyMap<string, string>,
+): string {
+  if (!pathVal || redactedValues.size === 0) return pathVal;
+  const subSanitized = sanitizeTextWithRedactions(pathVal, redactedValues);
+  const parts = subSanitized.split(/([\\/])/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const exact = redactedValues.get(seg);
+    if (exact !== undefined) {
+      parts[i] = exact;
+      continue;
+    }
+    const hashMatch = /^(.+)-([0-9a-f]{8})(\.[^.]+)$/i.exec(seg);
+    if (hashMatch) {
+      const prefixMasked = redactedValues.get(hashMatch[1]);
+      if (prefixMasked !== undefined) {
+        parts[i] = `${prefixMasked}-${hashMatch[2]}${hashMatch[3]}`;
+        continue;
+      }
+    }
+    const dotIdx = seg.lastIndexOf(".");
+    if (dotIdx > 0) {
+      const stem = seg.slice(0, dotIdx);
+      const ext = seg.slice(dotIdx);
+      const stemMasked = redactedValues.get(stem);
+      if (stemMasked !== undefined) {
+        parts[i] = `${stemMasked}${ext}`;
+      }
+    }
+  }
+  return parts.join("");
+}
+
+/**
+ * R13-H4: Sanitize subprocess validator (`mihomo -t`) stdout/stderr using secrets extracted from
+ * the candidate YAML plus plugin settings secrets and URL token masking.
+ */
+export function sanitizeDiagnosticsForYaml(
+  message: string,
+  yamlText: string,
+  extraRedactions?: ReadonlyMap<string, string>,
+  extraSecrets?: ReadonlyArray<string>,
+): string {
+  if (!message) return message;
+  const redactionMap = new Map<string, string>(extraRedactions ?? []);
+  const explicitSecrets: string[] = [...(extraSecrets ?? [])];
+  try {
+    const doc = parseDocument(yamlText, { merge: true, prettyErrors: false });
+    if (doc.errors.length === 0 && doc.contents) {
+      const yamlMap = computeRedactionMap(doc, extraRedactions);
+      for (const [k, v] of yamlMap.entries()) {
+        redactionMap.set(k, v);
+      }
+    }
+  } catch {
+    // Keep extraRedactions/extraSecrets if candidate YAML cannot be parsed cleanly.
+  }
+  for (const key of redactionMap.keys()) {
+    if (key && !/^https?:\/\//i.test(key)) {
+      explicitSecrets.push(key);
+    }
+  }
+  const urlMasked = message.replace(/https?:\/\/[^\s"'<>\\)]+/gi, (rawUrl) => {
+    const trailMatch = /[.,;:]+$/.exec(rawUrl);
+    const core = trailMatch ? rawUrl.slice(0, -trailMatch[0].length) : rawUrl;
+    const trail = trailMatch ? trailMatch[0] : "";
+    return `${maskUrl(core)}${trail}`;
+  });
+  const sanitized = sanitizeControllerDiagnostic(urlMasked, redactionMap, explicitSecrets);
+  if (sanitized === "Mihomo 控制器请求失败（响应详情已脱敏）") {
+    return "校验输出包含敏感信息，详情已脱敏。";
+  }
+  return sanitized;
+}
+
 function splitTopLevelCommas(text: string): string[] {
   const parts: string[] = [];
   let depth = 0;
@@ -1606,26 +1737,25 @@ function computeRedactionMap(
   return redactedValues;
 }
 
-interface CapturedReferenceSections {
-  proxiesSeqs: YAMLSeq[];
-  listenersSeqs: YAMLSeq[];
-  groupsSeqs: YAMLSeq[];
-  rulesSeqs: YAMLSeq[];
-  providerMaps: YAMLMap[];
-  subRulesMaps: YAMLMap[];
+interface CapturedReferenceTargets {
+  entityScalars: Scalar[];
+  ruleScalars: Scalar[];
+  pathScalars: Scalar[];
 }
 
-function captureReferenceSections(
+/**
+ * R13-H1, R13-H2 & R13-H3: Capture concrete target Scalar nodes during Pass 1 against the
+ * untouched AST so Pass 2 scalar redactions can never invalidate alias-key classification
+ * (e.g. `secret: &field proxy` + `*field: EXT_SECRET`) before Pass 3 runs.
+ */
+function captureReferenceTargets(
   doc: Document.Parsed,
   containers: ContainerContexts,
-): CapturedReferenceSections {
-  const result: CapturedReferenceSections = {
-    proxiesSeqs: [],
-    listenersSeqs: [],
-    groupsSeqs: [],
-    rulesSeqs: [],
-    providerMaps: [],
-    subRulesMaps: [],
+): CapturedReferenceTargets {
+  const targets: CapturedReferenceTargets = {
+    entityScalars: [],
+    ruleScalars: [],
+    pathScalars: [],
   };
   const unwrap = (node: unknown): unknown => {
     let cur = node;
@@ -1637,65 +1767,19 @@ function captureReferenceSections(
     }
     return cur;
   };
-  const seenMaps = new WeakSet<object>();
-  for (const rootNode of containers.rootMaps) {
-    if (!isMap(rootNode) || seenMaps.has(rootNode)) continue;
-    seenMaps.add(rootNode);
-    for (const pair of rootNode.items) {
-      if (isMergeKeyNode(pair.key)) continue;
-      const keyInfo = resolveKeyLabel(doc, pair.key);
-      if (!keyInfo.known) continue;
-      const keyLower = keyInfo.text.toLowerCase();
-      const val = unwrap(pair.value);
-      if (keyLower === "proxies" && isSeq(val)) result.proxiesSeqs.push(val);
-      else if (keyLower === "listeners" && isSeq(val)) result.listenersSeqs.push(val);
-      else if (keyLower === "proxy-groups" && isSeq(val)) result.groupsSeqs.push(val);
-      else if (keyLower === "rules" && isSeq(val)) result.rulesSeqs.push(val);
-      else if ((keyLower === "proxy-providers" || keyLower === "rule-providers") && isMap(val)) {
-        result.providerMaps.push(val);
-      } else if (keyLower === "sub-rules" && isMap(val)) {
-        result.subRulesMaps.push(val);
-      }
-    }
-  }
-  return result;
-}
-
-function redactReferenceSectionsInDoc(
-  doc: Document.Parsed,
-  sections: CapturedReferenceSections,
-  redactedValues: ReadonlyMap<string, string>,
-): void {
-  if (redactedValues.size === 0) return;
-
-  const unwrap = (node: unknown): unknown => {
-    let cur = node;
-    const seen = new WeakSet<object>();
-    while (cur && typeof cur === "object" && isAlias(cur)) {
-      if (seen.has(cur)) return null;
-      seen.add(cur);
-      cur = cur.resolve(doc);
-    }
-    return cur;
-  };
-
-  // R12-H3: Two-phase scalar updates so anchored reference definitions (e.g. `rule-template: &r MATCH,abc`)
-  // are masked in place without altering later key lookups during traversal.
-  const pendingScalarUpdates = new Map<Scalar, string>();
-
-  const redactLeaf = (
-    node: unknown,
-    transform: (val: string) => string,
-  ): void => {
-    const targetScalar = isScalar(node) ? node : isAlias(node) ? unwrap(node) : null;
-    if (!isScalar(targetScalar) || targetScalar.value == null) return;
-    const base = pendingScalarUpdates.get(targetScalar) ?? String(targetScalar.value);
-    const next = transform(base);
-    if (next !== base) {
-      pendingScalarUpdates.set(targetScalar, next);
+  const pushScalar = (bucket: Scalar[], node: unknown) => {
+    const resolved = isScalar(node) ? node : isAlias(node) ? unwrap(node) : null;
+    if (isScalar(resolved) && resolved.value != null) {
+      bucket.push(resolved);
     }
   };
-
+  const pushSeqScalars = (bucket: Scalar[], seqNode: unknown) => {
+    const seq = unwrap(seqNode);
+    if (!isSeq(seq)) return;
+    for (const item of seq.items) {
+      pushScalar(bucket, item);
+    }
+  };
   const walkMergedMap = (
     node: unknown,
     visitMap: (m: YAMLMap) => void,
@@ -1717,78 +1801,99 @@ function redactReferenceSectionsInDoc(
       }
     }
   };
-
-  const redactEntity = (val: string) => redactExactOrSubstringToken(val, redactedValues);
-  const redactRule = (val: string) => redactRuleStringByEntities(val, redactedValues).text;
-
-  const redactSeqItems = (seqNode: unknown, transform: (val: string) => string) => {
-    const seq = unwrap(seqNode);
-    if (!isSeq(seq)) return;
-    for (let i = 0; i < seq.items.length; i += 1) {
-      redactLeaf(seq.items[i], transform);
-    }
-  };
-
-  const redactMapFields = (mapNode: unknown, scalarKeys: ReadonlySet<string>, seqKeys?: ReadonlySet<string>) => {
+  const captureMapFields = (
+    mapNode: unknown,
+    entityScalarKeys: ReadonlySet<string>,
+    entitySeqKeys?: ReadonlySet<string>,
+    pathScalarKeys?: ReadonlySet<string>,
+  ) => {
     walkMergedMap(mapNode, (m) => {
       for (const pair of m.items) {
         if (isMergeKeyNode(pair.key)) continue;
         const keyInfo = resolveKeyLabel(doc, pair.key);
         if (!keyInfo.known) continue;
         const k = keyInfo.text.toLowerCase();
-        if (scalarKeys.has(k)) {
-          redactLeaf(pair.value, redactEntity);
-        } else if (seqKeys?.has(k)) {
-          redactSeqItems(pair.value, redactEntity);
+        if (entityScalarKeys.has(k)) {
+          pushScalar(targets.entityScalars, pair.value);
+        } else if (entitySeqKeys?.has(k)) {
+          pushSeqScalars(targets.entityScalars, pair.value);
+        } else if (pathScalarKeys?.has(k)) {
+          pushScalar(targets.pathScalars, pair.value);
         }
       }
     });
   };
 
   const proxyScalarKeys = new Set(["name", "dialer-proxy"]);
-  for (const seq of sections.proxiesSeqs) {
-    for (const item of seq.items) {
-      redactMapFields(item, proxyScalarKeys);
-    }
-  }
-
   const listenerScalarKeys = new Set(["name", "proxy", "rule"]);
-  for (const seq of sections.listenersSeqs) {
-    for (const item of seq.items) {
-      redactMapFields(item, listenerScalarKeys);
-    }
-  }
-
   const groupScalarKeys = new Set(["name"]);
   const groupSeqKeys = new Set(["use", "proxies"]);
-  for (const seq of sections.groupsSeqs) {
-    for (const item of seq.items) {
-      redactMapFields(item, groupScalarKeys, groupSeqKeys);
+  const providerEntityKeys = new Set(["proxy"]);
+  const providerPathKeys = new Set(["path"]);
+
+  const seenMaps = new WeakSet<object>();
+  for (const rootNode of containers.rootMaps) {
+    if (!isMap(rootNode) || seenMaps.has(rootNode)) continue;
+    seenMaps.add(rootNode);
+    for (const pair of rootNode.items) {
+      if (isMergeKeyNode(pair.key)) continue;
+      const keyInfo = resolveKeyLabel(doc, pair.key);
+      if (!keyInfo.known) continue;
+      const keyLower = keyInfo.text.toLowerCase();
+      const val = unwrap(pair.value);
+      if (keyLower === "proxies" && isSeq(val)) {
+        for (const item of val.items) captureMapFields(item, proxyScalarKeys);
+      } else if (keyLower === "listeners" && isSeq(val)) {
+        for (const item of val.items) captureMapFields(item, listenerScalarKeys);
+      } else if (keyLower === "proxy-groups" && isSeq(val)) {
+        for (const item of val.items) captureMapFields(item, groupScalarKeys, groupSeqKeys);
+      } else if (keyLower === "rules" && isSeq(val)) {
+        pushSeqScalars(targets.ruleScalars, val);
+      } else if ((keyLower === "proxy-providers" || keyLower === "rule-providers") && isMap(val)) {
+        walkMergedMap(val, (m) => {
+          for (const pPair of m.items) {
+            if (isMergeKeyNode(pPair.key)) continue;
+            pushScalar(targets.entityScalars, pPair.key);
+            captureMapFields(pPair.value, providerEntityKeys, undefined, providerPathKeys);
+          }
+        });
+      } else if (keyLower === "sub-rules" && isMap(val)) {
+        walkMergedMap(val, (m) => {
+          for (const sPair of m.items) {
+            if (isMergeKeyNode(sPair.key)) continue;
+            pushScalar(targets.entityScalars, sPair.key);
+            pushSeqScalars(targets.ruleScalars, sPair.value);
+          }
+        });
+      }
     }
   }
+  return targets;
+}
 
-  for (const seq of sections.rulesSeqs) {
-    redactSeqItems(seq, redactRule);
-  }
+function applyReferenceTargetRedactions(
+  targets: CapturedReferenceTargets,
+  redactedValues: ReadonlyMap<string, string>,
+): void {
+  if (redactedValues.size === 0) return;
 
-  for (const map of sections.providerMaps) {
-    walkMergedMap(map, (m) => {
-      for (const pair of m.items) {
-        if (isMergeKeyNode(pair.key)) continue;
-        redactLeaf(pair.key, redactEntity);
-      }
-    });
-  }
+  const pendingScalarUpdates = new Map<Scalar, string>();
+  const applyScalar = (scalar: Scalar, transform: (val: string) => string) => {
+    if (scalar.value == null) return;
+    const base = pendingScalarUpdates.get(scalar) ?? String(scalar.value);
+    const next = transform(base);
+    if (next !== base) {
+      pendingScalarUpdates.set(scalar, next);
+    }
+  };
 
-  for (const map of sections.subRulesMaps) {
-    walkMergedMap(map, (m) => {
-      for (const pair of m.items) {
-        if (isMergeKeyNode(pair.key)) continue;
-        redactLeaf(pair.key, redactEntity);
-        redactSeqItems(pair.value, redactRule);
-      }
-    });
-  }
+  const redactEntity = (val: string) => redactExactOrSubstringToken(val, redactedValues);
+  const redactRule = (val: string) => redactRuleStringByEntities(val, redactedValues).text;
+  const redactPath = (val: string) => sanitizeProviderPath(val, redactedValues);
+
+  for (const scalar of targets.entityScalars) applyScalar(scalar, redactEntity);
+  for (const scalar of targets.ruleScalars) applyScalar(scalar, redactRule);
+  for (const scalar of targets.pathScalars) applyScalar(scalar, redactPath);
 
   for (const [scalar, nextVal] of pendingScalarUpdates.entries()) {
     scalar.value = nextVal;
@@ -1802,10 +1907,10 @@ function applyTwoPassRedaction(
   const redactedValues = new Map<string, string>();
   if (!doc.contents) return redactedValues;
 
-  // Pass 1: classify all keys, reference sections, and redaction targets against the untouched AST
+  // Pass 1: classify all keys, reference target scalars, and redaction targets against the untouched AST
   // so mutating an anchored scalar cannot alter classification of later alias keys.
   const containers = collectContainerContexts(doc);
-  const referenceSections = captureReferenceSections(doc, containers);
+  const referenceTargets = captureReferenceTargets(doc, containers);
   const plan = buildRedactionPlan(doc, containers);
 
   // Pass 2: apply collected redactions and record original->masked mappings for live-state sanitization.
@@ -1834,9 +1939,9 @@ function applyTwoPassRedaction(
     }
   }
 
-  // Pass 3 (R11-H1 & R11-H2): consistently redact independent literal references to redacted
-  // entity names across rules, sub-rules, dialer-proxy, listeners, groups, and provider keys.
-  redactReferenceSectionsInDoc(doc, referenceSections, redactedValues);
+  // Pass 3 (R11-H1, R11-H2, R13-H1, R13-H2 & R13-H3): apply entity/rule/path redactions to
+  // pre-captured target scalars without re-resolving any keys.
+  applyReferenceTargetRedactions(referenceTargets, redactedValues);
 
   return redactedValues;
 }
@@ -2146,6 +2251,8 @@ function collectUnredactedReferences(doc: Document.Parsed): {
   listeners: Array<{ name: string; proxy: string }>;
   proxies: Array<{ name: string; dialerProxy: string }>;
   groups: Array<{ name: string; use: string[]; proxies: string[] }>;
+  providers: Array<{ name: string; proxy: string }>;
+  ruleProviders: Array<{ name: string; proxy: string }>;
   rules: Array<{ index: number; type: string; payload: string; target: string }>;
 } {
   const data = asRecord(doc.toJS());
@@ -2171,11 +2278,19 @@ function collectUnredactedReferences(doc: Document.Parsed): {
       use: asStringArray(obj["use"]),
       proxies: asStringArray(obj["proxies"]),
     }));
+  const providers = Object.entries(asRecord(data["proxy-providers"])).map(([name, val]) => ({
+    name,
+    proxy: asString(asRecord(val)["proxy"], ""),
+  }));
+  const ruleProviders = Object.entries(asRecord(data["rule-providers"])).map(([name, val]) => ({
+    name,
+    proxy: asString(asRecord(val)["proxy"], ""),
+  }));
   const rules = (Array.isArray(data["rules"]) ? data["rules"] : [])
     .map((entry) => asString(entry))
     .filter((line) => line.trim().length > 0)
     .map((rawRule, idx) => parseRuleString(rawRule, idx));
-  return { listeners, proxies, groups, rules };
+  return { listeners, proxies, groups, providers, ruleProviders, rules };
 }
 
 function parseEditableDocument(raw: string): {
@@ -2361,6 +2476,11 @@ function isGroupSharedOutsideParent(
   const proxies = Array.isArray(rawData["proxies"]) ? rawData["proxies"] : [];
   for (const entry of proxies) {
     if (asString(asRecord(entry)["dialer-proxy"]) === autoGroupName) return true;
+  }
+  for (const sectionKey of ["proxy-providers", "rule-providers"] as const) {
+    for (const entry of Object.values(asRecord(rawData[sectionKey]))) {
+      if (asString(asRecord(entry)["proxy"]) === autoGroupName) return true;
+    }
   }
   const rules = Array.isArray(rawData["rules"]) ? rawData["rules"] : [];
   for (let i = 0; i < rules.length; i += 1) {
@@ -2686,6 +2806,52 @@ function renameReferences(
           setRuleLinePreservingComment(doc, members, i, newName);
         }
       }
+    }
+  }
+
+  // R13-H1: Cascade proxy-or-group renames into provider-level `proxy` routing fields.
+  for (const sectionKey of ["proxy-providers", "rule-providers"] as const) {
+    const resolvedProvMap = asRecord(resolvedData[sectionKey]);
+    const needsProvCascade = Object.values(resolvedProvMap).some(
+      (entry) => asString(asRecord(entry)["proxy"]) === oldName,
+    );
+    if (!needsProvCascade) continue;
+    const sectionLabel = `配置段「${sectionKey}」`;
+    const provPair = findMapPairResolved(doc, root, sectionKey, referencedAnchors, sectionLabel);
+    const provMap = provPair?.value;
+    assertSectionAnchorSafe(provMap, referencedAnchors, sectionLabel);
+    if (!isMap(provMap)) {
+      throw new Error(`${sectionLabel}包含需级联更新的 proxy 引用，但不是标准映射结构，请在高级 YAML 中编辑。`);
+    }
+    assertNoMergeInheritance(provMap, sectionLabel);
+    for (const pair of provMap.items) {
+      if (isMergeKeyNode(pair.key)) continue;
+      const keyInfo = resolveKeyLabel(doc, pair.key);
+      const rawProvKey = keyInfo.known ? keyInfo.text : "";
+      const provEntryLabel = `${sectionKey}.${sanitizeTextWithRedactions(rawProvKey, redactionMap)}`;
+      if (isAlias(pair.value)) {
+        const resolvedVal = asRecord(pair.value.resolve(doc)?.toJS(doc));
+        if (asString(resolvedVal["proxy"]) === oldName) {
+          assertNoSharedAnchors(pair.value, referencedAnchors, provEntryLabel);
+        }
+        continue;
+      }
+      if (!isMap(pair.value)) continue;
+      if (asString(asRecord(pair.value.toJS(doc))["proxy"]) !== oldName) continue;
+      assertSectionAnchorSafe(pair.value, referencedAnchors, provEntryLabel);
+      assertNoMergeInheritance(pair.value, provEntryLabel);
+      const proxyPair = findMapPairResolved(
+        doc,
+        pair.value,
+        "proxy",
+        referencedAnchors,
+        `${sectionKey}.proxy`,
+      );
+      if (!proxyPair) {
+        throw new Error(`${provEntryLabel}.proxy 结构受保护，请在高级 YAML 中重命名。`);
+      }
+      assertNoSharedAnchors(proxyPair.value, referencedAnchors, `${sectionKey}.proxy`);
+      pair.value.set("proxy", newName);
     }
   }
 
@@ -3096,6 +3262,12 @@ export function mutateDeleteProxy(
   }
   for (const group of refsView.groups) {
     if (group.proxies.includes(name)) refs.push(`代理组 ${safeLabel(group.name)}`);
+  }
+  for (const provider of refsView.providers) {
+    if (provider.proxy === name) refs.push(`订阅 ${safeLabel(provider.name)} 的 proxy`);
+  }
+  for (const rp of refsView.ruleProviders) {
+    if (rp.proxy === name) refs.push(`规则集 ${safeLabel(rp.name)} 的 proxy`);
   }
   for (const rule of refsView.rules) {
     if (rule.target === name) {
@@ -3544,6 +3716,12 @@ export function mutateDeleteGroup(
   }
   for (const group of refsView.groups) {
     if (group.name !== name && group.proxies.includes(name)) refs.push(`代理组 ${safeLabel(group.name)}`);
+  }
+  for (const provider of refsView.providers) {
+    if (provider.proxy === name) refs.push(`订阅 ${safeLabel(provider.name)} 的 proxy`);
+  }
+  for (const rp of refsView.ruleProviders) {
+    if (rp.proxy === name) refs.push(`规则集 ${safeLabel(rp.name)} 的 proxy`);
   }
   for (const rule of refsView.rules) {
     if (rule.target === name) {

@@ -766,42 +766,58 @@ export function PortsRulesTab({
             <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700" }}>
               选择用于此中间跳的订阅（可多选或全选）
             </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              <Chip
-                theme={theme}
-                label={`全部订阅 (${selectableProviders.length})`}
-                selected={
-                  selectableProviders.length > 0 &&
-                  selectableProviders.every((p) => groupSourceDraft.use.includes(p.name))
-                }
-                onPress={() =>
-                  setGroupSourceDraft((prev) =>
-                    prev ? { ...prev, use: selectableProviders.map((p) => p.name) } : prev,
-                  )
-                }
-              />
-              {selectableProviders.map((p) => {
-                const picked = groupSourceDraft.use.includes(p.name);
-                const countLabel = p.live ? ` (${p.live.nodeCount})` : "";
-                return (
-                  <Chip
-                    key={p.name}
-                    theme={theme}
-                    label={`${p.name}${countLabel}`}
-                    selected={picked}
-                    onPress={() =>
-                      setGroupSourceDraft((prev) => {
-                        if (!prev) return prev;
-                        const nextUse = prev.use.includes(p.name)
-                          ? prev.use.filter((x) => x !== p.name)
-                          : [...prev.use, p.name];
-                        return { ...prev, use: nextUse };
-                      })
-                    }
-                  />
-                );
-              })}
-            </View>
+            {(() => {
+              const groupHasProtectedUse = group.use.some((u) => !isSelectableEntityName(u));
+              return (
+                <>
+                  {groupHasProtectedUse ? (
+                    <Text style={{ color: c.statusWarning, fontSize: 11 }}>
+                      当前代理组包含脱敏或特殊命名订阅，为防误删已锁定订阅范围（请在高级 YAML 中增删订阅）；下方地区筛选仍可安全修改。
+                    </Text>
+                  ) : null}
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Chip
+                      theme={theme}
+                      label={`全部订阅 (${selectableProviders.length})`}
+                      selected={
+                        selectableProviders.length > 0 &&
+                        selectableProviders.every((p) => groupSourceDraft.use.includes(p.name))
+                      }
+                      disabled={groupHasProtectedUse}
+                      onPress={() => {
+                        if (groupHasProtectedUse) return;
+                        setGroupSourceDraft((prev) =>
+                          prev ? { ...prev, use: selectableProviders.map((p) => p.name) } : prev,
+                        );
+                      }}
+                    />
+                    {selectableProviders.map((p) => {
+                      const picked = groupSourceDraft.use.includes(p.name);
+                      const countLabel = p.live ? ` (${p.live.nodeCount})` : "";
+                      return (
+                        <Chip
+                          key={p.name}
+                          theme={theme}
+                          label={`${p.name}${countLabel}`}
+                          selected={picked}
+                          disabled={groupHasProtectedUse}
+                          onPress={() => {
+                            if (groupHasProtectedUse) return;
+                            setGroupSourceDraft((prev) => {
+                              if (!prev) return prev;
+                              const nextUse = prev.use.includes(p.name)
+                                ? prev.use.filter((x) => x !== p.name)
+                                : [...prev.use, p.name];
+                              return { ...prev, use: nextUse };
+                            });
+                          }}
+                        />
+                      );
+                    })}
+                  </View>
+                </>
+              );
+            })()}
             <View style={{ gap: 6 }}>
               <Field
                 theme={theme}

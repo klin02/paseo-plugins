@@ -667,7 +667,7 @@ export function registerMihomoHandlers(
   });
 
   server.handle(setModeRpc, async ({ mode, persist, revision }) => {
-    const { paths, api, reloadFromValidated } = await getApi();
+    const { paths, api, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     if (!persist) {
       await api.patchMode(mode);
       return {
@@ -688,6 +688,8 @@ export function registerMihomoHandlers(
       reason: `mode-${mode}`,
       transform: (currentRaw) => mutateMode(currentRaw, mode),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
     return {
       ok: true,
@@ -794,10 +796,12 @@ export function registerMihomoHandlers(
   });
 
   server.handle(reloadConfigRpc, async () => {
-    const { paths, reloadFromValidated } = await getApi(true);
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi(true);
     const res = await validatedReloadConfig({
       paths,
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
     return { ok: res.ok, message: res.message };
   });
@@ -809,123 +813,145 @@ export function registerMihomoHandlers(
   });
 
   server.handle(upsertProviderRpc, async (input) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: input.revision,
       reason: `provider-${input.name}`,
       transform: (currentRaw) => mutateUpsertProvider(currentRaw, input, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(deleteProviderRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-provider-${name}`,
       transform: (currentRaw) => mutateDeleteProvider(currentRaw, name, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(upsertProxyRpc, async (input) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: input.revision,
       reason: `proxy-${input.name}`,
       transform: (currentRaw) => mutateUpsertProxy(currentRaw, input, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(deleteProxyRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-proxy-${name}`,
       transform: (currentRaw) => mutateDeleteProxy(currentRaw, name, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(upsertListenerRpc, async (input) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: input.revision,
       reason: `listener-${input.name}`,
       transform: (currentRaw) => mutateUpsertListener(currentRaw, input, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(deleteListenerRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-listener-${name}`,
       transform: (currentRaw) => mutateDeleteListener(currentRaw, name, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(upsertGroupRpc, async (input) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: input.revision,
       reason: `group-${input.name}`,
       transform: (currentRaw) => mutateUpsertGroup(currentRaw, input, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(deleteGroupRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-group-${name}`,
       transform: (currentRaw) => mutateDeleteGroup(currentRaw, name, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(saveRulesRpc, async ({ revision, rules, sourceIndices }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi(true);
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi(true);
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: "rules",
       transform: (currentRaw) => mutateRules(currentRaw, rules, sourceIndices, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(upsertRuleProviderRpc, async (input) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: input.revision,
       reason: `rule-provider-${input.name}`,
       transform: (currentRaw) => mutateUpsertRuleProvider(currentRaw, input, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(deleteRuleProviderRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, reloadFromValidated } = await getApi();
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-rule-provider-${name}`,
       transform: (currentRaw) => mutateDeleteRuleProvider(currentRaw, name, extraRedactions),
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
@@ -1002,22 +1028,32 @@ export function registerMihomoHandlers(
   server.handle(validateYamlRpc, async ({ yaml }) => {
     const ctx = await loadContext(settingsStore);
     const { paths } = requireValidContext(ctx);
+    const extraRedactions = settingsExtraRedactions(ctx.settings);
+    const explicitSecrets = [
+      ctx.settings?.secret ?? "",
+      paths.secret,
+      ctx.summary?.secret ?? "",
+    ];
     return validateYamlWithMihomo({
       yamlText: yaml,
       configDir: paths.configDir,
       mihomoBinary: paths.mihomoBinary,
       requireBinary: false,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
   server.handle(saveRawYamlRpc, async ({ revision, yaml }) => {
-    const { paths, reloadFromValidated } = await getApi(false);
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi(false);
     return applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: "raw-yaml",
       transform: () => yaml,
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 
@@ -1031,7 +1067,7 @@ export function registerMihomoHandlers(
   });
 
   server.handle(restoreBackupRpc, async ({ revision, filename }) => {
-    const { paths, reloadFromValidated } = await getApi(false);
+    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi(false);
     const backupContent = await readBackupFile(paths.backupDir, filename);
     return applyConfigChange({
       paths,
@@ -1039,6 +1075,8 @@ export function registerMihomoHandlers(
       reason: "restore",
       transform: () => backupContent,
       reloadFn: reloadFromValidated,
+      extraRedactions,
+      extraSecrets: explicitSecrets,
     });
   });
 }

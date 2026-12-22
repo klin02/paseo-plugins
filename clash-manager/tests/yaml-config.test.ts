@@ -28,6 +28,7 @@ import {
   parseConfigSummary,
   parseRuleString,
   sanitizeControllerDiagnostic,
+  sanitizeDiagnosticsForYaml,
 } from "../server/yaml-config.ts";
 
 const SAMPLE_CONFIG = `# Top-level comment should survive edits
@@ -1578,6 +1579,185 @@ rules:
       return true;
     },
   );
+});
+
+test("R13-H1, R13-H2, R13-H3, R13-H4 & R13-M1: provider proxy sharing/redaction/cascade, pre-captured alias-key targets, cache path sanitization, validator diagnostic sanitization, and alias-backed child protection", () => {
+  // R13-H1: provider-level `proxy` references participate in sharing detection, delete guards, rename cascade, and masking
+  const providerProxyYaml = `mixed-port: 7890
+secret: SECRET_PROV_PROXY
+proxy-providers:
+  sub1:
+    type: http
+    url: https://example.org/sub1
+    proxy: Auto
+  sub2:
+    type: http
+    url: https://example.org/sub2
+    proxy: SECRET_PROV_PROXY
+rule-providers:
+  rp1:
+    type: http
+    behavior: domain
+    url: https://example.org/rp1
+    proxy: SECRET_PROV_PROXY
+proxy-groups:
+  - name: Auto
+    type: url-test
+    use:
+      - sub1
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: Parent
+    type: select
+    proxies:
+      - Auto
+    use:
+      - sub1
+  - name: SECRET_PROV_PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Parent
+`;
+  const provProxySummary = parseConfigSummary(providerProxyYaml);
+  const parentGroup = provProxySummary.groups.find((g) => g.name === "Parent");
+  assert.equal(parentGroup?.autoSyncTargetIndex, null);
+  assert.equal(parentGroup?.autoSyncBlockedReason, "shared");
+  assert.throws(
+    () =>
+      mutateUpsertGroup(providerProxyYaml, {
+        originalName: "Parent",
+        name: "Parent",
+        type: "select",
+        use: ["sub1"],
+        syncAutoGroup: "Auto",
+      }),
+    /同时被其他策略或子规则引用/,
+  );
+  assert.throws(
+    () => mutateDeleteGroup(providerProxyYaml, "Auto"),
+    /订阅 sub1 的 proxy/,
+  );
+  const renamedAuto = mutateUpsertGroup(providerProxyYaml, {
+    originalName: "Auto",
+    name: "Auto2",
+    type: "url-test",
+    use: ["sub1"],
+  });
+  assert.ok(renamedAuto.includes("proxy: Auto2"));
+  const maskedProvProxy = maskYamlSecrets(providerProxyYaml);
+  assert.ok(!maskedProvProxy.includes("SECRET_PROV_PROXY"));
+
+  // R13-H2: Pass-1 target capture preserves alias-key classification across Pass-2 scalar redaction
+  const aliasKeyListenerYaml = `mixed-port: 7890
+secret: &field proxy
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 7891
+    *field : EXT_SECRET_R13
+rules:
+  - MATCH,DIRECT
+`;
+  const r13Extra = new Map([["EXT_SECRET_R13", "••••••••"]]);
+  const aliasKeyPreview = maskYamlSecrets(aliasKeyListenerYaml, r13Extra);
+  assert.ok(!aliasKeyPreview.includes("EXT_SECRET_R13"));
+  const aliasKeySummary = parseConfigSummary(aliasKeyListenerYaml, undefined, r13Extra);
+  assert.ok(!JSON.stringify(aliasKeySummary.listeners).includes("EXT_SECRET_R13"));
+  assert.equal(aliasKeySummary.rawTopology.listeners[0].proxy, "EXT_SECRET_R13");
+
+  // R13-H3: generated provider and rule-provider cache paths mask long and short sensitive names
+  const cachePathYaml = `mixed-port: 7890
+secret: abc
+proxy-providers:
+  EXT_SECRET_R13:
+    type: http
+    url: https://example.org/ext
+    path: ./providers/EXT_SECRET_R13.yaml
+  abc:
+    type: http
+    url: https://example.org/abc
+    path: ./providers/abc.yaml
+rule-providers:
+  abc:
+    type: http
+    behavior: domain
+    url: https://example.org/rp
+    path: ./rules/abc.yaml
+rules:
+  - MATCH,DIRECT
+`;
+  const pathSummary = parseConfigSummary(cachePathYaml, undefined, r13Extra);
+  assert.equal(pathSummary.providers[0].path, "./providers/••••••••.yaml");
+  assert.equal(pathSummary.providers[1].path, "./providers/••••••••.yaml");
+  assert.equal(pathSummary.ruleProviders[0].path, "./rules/••••••••.yaml");
+  const pathPreview = maskYamlSecrets(cachePathYaml, r13Extra);
+  assert.ok(!pathPreview.includes("EXT_SECRET_R13"));
+  assert.ok(!pathPreview.includes("./providers/abc.yaml"));
+  assert.ok(!pathPreview.includes("./rules/abc.yaml"));
+  // Editing unrelated field keeps original disk path untouched
+  const editedProvPath = mutateUpsertProvider(
+    cachePathYaml,
+    { originalName: "abc", name: "abc", url: "", filter: "US" },
+    new Map([["abc", "••••••••"]]),
+  );
+  assert.ok(editedProvPath.includes("./providers/abc.yaml"));
+
+  // R13-H4: sanitizeDiagnosticsForYaml masks YAML secrets (including 2-char), settings secret, and URL tokens
+  const diagYaml = `mixed-port: 7890
+secret: ab
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/sub/SUPER_TOK?token=RAW_TOK
+rules:
+  - MATCH,DIRECT
+`;
+  const diagLong = sanitizeDiagnosticsForYaml(
+    'level=error msg="failed to fetch https://example.org/sub/SUPER_TOK?token=RAW_TOK with EXT_SECRET_R13"',
+    diagYaml,
+    r13Extra,
+    ["EXT_SECRET_R13"],
+  );
+  assert.ok(!diagLong.includes("SUPER_TOK"));
+  assert.ok(!diagLong.includes("RAW_TOK"));
+  assert.ok(!diagLong.includes("EXT_SECRET_R13"));
+  const diagShort = sanitizeDiagnosticsForYaml(
+    'level=error msg="invalid secret=prefix_ab"',
+    diagYaml,
+    r13Extra,
+  );
+  assert.ok(!diagShort.includes("ab"));
+
+  // R13-M1: dedicated url-test child with alias-backed `use: *sources` is marked "protected"
+  const aliasChildYaml = `mixed-port: 7890
+sources: &sources
+  - s1
+proxy-providers:
+  s1:
+    type: http
+    url: https://example.org/s1
+proxy-groups:
+  - name: Auto
+    type: url-test
+    use: *sources
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: Parent
+    type: select
+    proxies:
+      - Auto
+    use:
+      - s1
+rules:
+  - MATCH,Parent
+`;
+  const aliasChildSummary = parseConfigSummary(aliasChildYaml);
+  const aliasParent = aliasChildSummary.groups.find((g) => g.name === "Parent");
+  assert.equal(aliasParent?.autoSyncTargetIndex, null);
+  assert.equal(aliasParent?.autoSyncBlockedReason, "protected");
 });
 
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {

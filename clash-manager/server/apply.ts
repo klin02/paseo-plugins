@@ -15,7 +15,11 @@ import { promisify } from "node:util";
 import { LineCounter, isMap, parseDocument } from "yaml";
 import type { BackupItem } from "../shared/contracts.ts";
 import type { ResolvedMihomoPaths } from "./paths.ts";
-import { computeRevision, formatSafeYamlParseError } from "./yaml-config.ts";
+import {
+  computeRevision,
+  formatSafeYamlParseError,
+  sanitizeDiagnosticsForYaml,
+} from "./yaml-config.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -61,6 +65,8 @@ export async function validateYamlWithMihomo(input: {
   configDir: string;
   mihomoBinary: string | null;
   requireBinary?: boolean;
+  extraRedactions?: ReadonlyMap<string, string>;
+  extraSecrets?: ReadonlyArray<string>;
 }): Promise<{ ok: boolean; syntaxOnly: boolean; output: string }> {
   const lineCounter = new LineCounter();
   const doc = parseDocument(input.yamlText, { merge: true, prettyErrors: false, lineCounter });
@@ -106,18 +112,32 @@ export async function validateYamlWithMihomo(input: {
       { timeout: 15000, maxBuffer: 1024 * 1024 },
     );
     const combined = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
+    const safeOutput = combined
+      ? sanitizeDiagnosticsForYaml(
+          combined,
+          input.yamlText,
+          input.extraRedactions,
+          input.extraSecrets,
+        )
+      : "mihomo -t 校验通过。";
     return {
       ok: true,
       syntaxOnly: false,
-      output: combined || "mihomo -t 校验通过。",
+      output: safeOutput,
     };
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     const detail = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim() || e.message || String(err);
+    const safeDetail = sanitizeDiagnosticsForYaml(
+      detail,
+      input.yamlText,
+      input.extraRedactions,
+      input.extraSecrets,
+    );
     return {
       ok: false,
       syntaxOnly: false,
-      output: `mihomo -t 校验未通过：\n${detail}`,
+      output: `mihomo -t 校验未通过：\n${safeDetail}`,
     };
   } finally {
     await unlink(tmpPath).catch(() => undefined);
@@ -138,6 +158,8 @@ export interface ApplyConfigChangeInput {
   reason: string;
   transform: (currentRaw: string) => string;
   reloadFn?: (configPath: string, validatedRaw: string) => Promise<void>;
+  extraRedactions?: ReadonlyMap<string, string>;
+  extraSecrets?: ReadonlyArray<string>;
   /** Test hook invoked after mihomo -t validation and right before the pre-commit re-check. */
   beforeCommitHook?: () => Promise<void>;
 }
@@ -175,6 +197,8 @@ export function applyConfigChange(
       configDir: input.paths.configDir,
       mihomoBinary: input.paths.mihomoBinary,
       requireBinary: true,
+      extraRedactions: input.extraRedactions,
+      extraSecrets: input.extraSecrets,
     });
     if (!validation.ok) {
       throw new Error(validation.output);
@@ -237,6 +261,8 @@ export function applyConfigChange(
 export function validatedReloadConfig(input: {
   paths: ResolvedMihomoPaths;
   reloadFn: (configPath: string, validatedRaw: string) => Promise<void>;
+  extraRedactions?: ReadonlyMap<string, string>;
+  extraSecrets?: ReadonlyArray<string>;
   beforeReloadHook?: () => Promise<void>;
 }): Promise<{ ok: boolean; revision: string; message: string }> {
   return enqueueWrite(async () => {
@@ -247,6 +273,8 @@ export function validatedReloadConfig(input: {
       configDir: input.paths.configDir,
       mihomoBinary: input.paths.mihomoBinary,
       requireBinary: true,
+      extraRedactions: input.extraRedactions,
+      extraSecrets: input.extraSecrets,
     });
     if (!validation.ok) {
       throw new Error(validation.output);
