@@ -1,0 +1,23 @@
+{
+  "id": "clash-manager",
+  "name": "Clash / Mihomo",
+  "description": "Visual Mihomo / Clash manager for Paseo: subscriptions, residential static egress chains (dialer-proxy), listeners, routing rules, live node selection, and validated hot-reload.",
+  "requirements": {
+    "paseo": ">=0.21.1"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--workspaces=false"
+    ]
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "Clash / Mihomo 代理管理",
+      "description": "在 Paseo 中可视化管理 Mihomo / Clash：订阅链接、家宽固定出口与链式代理、专用监听端口、分流规则、实时切节点与校验热重载。"
+    }
+  }
+}

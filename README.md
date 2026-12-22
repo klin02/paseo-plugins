@@ -18,6 +18,7 @@ Each directory contains a Paseo plugin, its installation requirements, and its s
 | [KXYAI Usage](./kxyai-usage) | Report KXYAI costs, quota, telemetry and local Gemini estimates | `github:klin02/paseo-plugins:kxyai-usage` |
 | [JobWatch](./jobwatch) | Show job progress in parent and child chats | `github:klin02/paseo-plugins:jobwatch` |
 | [Node Web](./node-web) | Browse from the daemon host in a workspace panel | `github:klin02/paseo-plugins:node-web` |
+| [Clash / Mihomo](./clash-manager) | Manage Mihomo subscriptions, residential proxy chains, and routing rules | `github:klin02/paseo-plugins:clash-manager` |
 
 ## Install
 
