@@ -1053,8 +1053,10 @@ export function PortsRulesTab({
         : boundStaticProxy?.dialerProxy
           ? groupByName.get(boundStaticProxy.dialerProxy)
           : undefined;
+    const probeHost = chain.clientListen || chain.listen;
     const probeProtocol: "http" | "socks5" =
       chain.listenerType.toLowerCase() === "socks" ? "socks5" : "http";
+    const directTlsWithoutGate = Boolean(chain.tlsEnabled && !chain.clientListen);
     const selectionId =
       middleGroup?.live?.selectionToken ??
       middleGroup?.live?.now ??
@@ -1064,7 +1066,7 @@ export function PortsRulesTab({
     const key = [
       String(chain.listenerIndex ?? chainIdx),
       chain.listenerName,
-      `${chain.listen}:${chain.port}`,
+      `${probeHost}:${chain.port}`,
       probeProtocol,
       chain.expectedIp ?? "",
       state.resolved.revision,
@@ -1095,9 +1097,22 @@ export function PortsRulesTab({
             </Text>
             <Badge
               theme={theme}
-              label={`${chain.listen}:${chain.port} (${chain.listenerType})`}
+              label={`${probeHost}:${chain.port} (${chain.listenerType})`}
               tone="accent"
             />
+            {chain.tlsClientAuth ? (
+              <Badge
+                theme={theme}
+                label={
+                  chain.clientListen && chain.clientListen !== chain.listen
+                    ? `mTLS 隔离（后端 ${chain.listen}）`
+                    : "mTLS 认证"
+                }
+                tone="success"
+              />
+            ) : chain.tlsEnabled ? (
+              <Badge theme={theme} label="TLS 监听" tone="muted" />
+            ) : null}
             {chain.fixedExitConfigured ? (
               <Badge theme={theme} label="配置：固定家宽末跳" tone="success" />
             ) : (
@@ -1111,12 +1126,12 @@ export function PortsRulesTab({
               label={probing ? "探测中…" : "探测出口 IP"}
               tone="primary"
               compact
-              disabled={busyKey !== null || !state.live.reachable}
+              disabled={busyKey !== null || !state.live.reachable || directTlsWithoutGate}
               onPress={() =>
                 void runEgress(
                   key,
                   chain.port,
-                  chain.listen,
+                  probeHost,
                   probeProtocol,
                   chain.expectedIp ?? undefined,
                 )
@@ -1307,8 +1322,16 @@ export function PortsRulesTab({
       {/* Default Port & Routing Rules */}
       <SectionTitle
         theme={theme}
-        title={`默认端口（${state.general.bindAddress || "127.0.0.1"}:${state.general.mixedPort ?? 7890}）与分流规则`}
-        subtitle="未走专用端口的普通流量按此模式与规则分流。"
+        title={
+          state.general.mixedPort
+            ? `默认端口（${state.general.bindAddress || "127.0.0.1"}:${state.general.mixedPort}）与分流规则`
+            : "分流模式与规则"
+        }
+        subtitle={
+          state.general.mixedPort
+            ? "未走专用端口的普通流量按此模式与规则分流。"
+            : "未配置全局 mixed-port；通用端口按此处运行模式与分流规则路由。"
+        }
         action={
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {state.general.mixedPort ? (

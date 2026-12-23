@@ -44,6 +44,9 @@ interface RawChainTopology {
     masked: boolean;
     type: string;
     listen: string;
+    clientListen: string;
+    tlsEnabled: boolean;
+    tlsClientAuth: boolean;
     port: number;
     proxy: string;
   }>;
@@ -612,13 +615,27 @@ export function parseConfigSummary(
       const nameMasked = name !== rawName || redactedValues.has(rawName);
       const displayName = name || sanitizeTextWithRedactions(rawName, redactedValues);
       const type = asString(obj["type"], "mixed");
+      const listen = asString(obj["listen"], "127.0.0.1");
+      const clientListen = asString(obj["x-client-listen"], "").trim();
+      const tlsEnabled = Boolean(
+        asString(rawObj["certificate"], "").trim() && asString(rawObj["private-key"], "").trim(),
+      );
+      const tlsClientAuth =
+        tlsEnabled &&
+        Boolean(
+          asString(rawObj["client-auth-cert"], "").trim() ||
+            asString(rawObj["client-auth-type"], "").toLowerCase().includes("require"),
+        );
       rawTopologyListeners.push({
         index,
         rawName,
         displayName,
         masked: nameMasked,
         type,
-        listen: asString(obj["listen"], "127.0.0.1"),
+        listen,
+        clientListen,
+        tlsEnabled,
+        tlsClientAuth,
         port: asNumberOrNull(obj["port"]) ?? 0,
         proxy: asString(rawObj["proxy"], ""),
       });
@@ -631,7 +648,10 @@ export function parseConfigSummary(
           !nameMasked &&
           rawName === rawName.trim() &&
           !rawName.includes(","),
-        listen: asString(obj["listen"], "127.0.0.1"),
+        listen,
+        ...(clientListen ? { clientListen } : {}),
+        ...(tlsEnabled ? { tlsEnabled } : {}),
+        ...(tlsClientAuth ? { tlsClientAuth } : {}),
         port: asNumberOrNull(obj["port"]) ?? 0,
         proxy: asString(obj["proxy"], ""),
         rule: asString(obj["rule"], ""),
@@ -2524,11 +2544,16 @@ export function buildChainSummaries(
   const sanitize = (val: string) => sanitizeTextWithRedactions(val, redactionSource);
 
   return summary.rawTopology.listeners.map((listener) => {
+    const effectiveClientListen = listener.clientListen || listener.listen;
+    const listenerDetail =
+      listener.clientListen && listener.clientListen !== listener.listen
+        ? `${listener.type} ${listener.clientListen}:${listener.port} → ${listener.tlsClientAuth ? "mTLS " : listener.tlsEnabled ? "TLS " : ""}${listener.listen}:${listener.port}`
+        : `${listener.type} ${listener.listen}:${listener.port}`;
     const hops: ChainHop[] = [
       {
         kind: "listener",
         name: listener.displayName,
-        detail: `${listener.type} ${listener.listen}:${listener.port}`,
+        detail: listenerDetail,
         activeNode: null,
         alive: null,
       },
@@ -2600,6 +2625,9 @@ export function buildChainSummaries(
       listenerIndex: listener.index,
       listenerType: listener.type,
       listen: listener.listen,
+      clientListen: effectiveClientListen,
+      ...(listener.tlsEnabled ? { tlsEnabled: true } : {}),
+      ...(listener.tlsClientAuth ? { tlsClientAuth: true } : {}),
       port: listener.port,
       boundProxy: listener.proxy ? sanitize(listener.proxy) : "",
       boundProxyIndex,

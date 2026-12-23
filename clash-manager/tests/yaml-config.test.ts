@@ -2705,6 +2705,78 @@ rules:
   assert.ok(pathlessReordered.includes("- MATCH,abcd.yaml"));
 });
 
+test("mTLS listener x-client-listen metadata, chain clientListen projection, missing mixed-port, and TLS field preservation on edit", () => {
+  const mtlsYaml = `allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+external-controller: 127.0.0.1:27366
+secret: test-controller-secret
+proxies:
+  - name: EXIT-STATIC
+    type: socks5
+    server: 198.51.100.10
+    port: 1337
+    dialer-proxy: US-HOP
+listeners:
+  - name: general
+    type: mixed
+    listen: 127.0.0.2
+    port: 27364
+    udp: false
+    certificate: ./local-access/server.pem
+    private-key: ./local-access/server.key
+    client-auth-cert: ./local-access/client.pem
+    x-client-listen: 127.0.0.1
+  - name: app-dedicated
+    type: mixed
+    listen: 127.0.0.2
+    port: 27365
+    proxy: EXIT-STATIC
+    udp: false
+    certificate: ./local-access/server.pem
+    private-key: ./local-access/server.key
+    client-auth-cert: ./local-access/client.pem
+    x-client-listen: 127.0.0.1
+proxy-groups:
+  - name: US-HOP
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,US-HOP
+`;
+  const summary = parseConfigSummary(mtlsYaml);
+  assert.equal(summary.general.mixedPort, null);
+  assert.equal(summary.listeners[0].listen, "127.0.0.2");
+  assert.equal(summary.listeners[0].clientListen, "127.0.0.1");
+  assert.equal(summary.listeners[0].tlsEnabled, true);
+  assert.equal(summary.listeners[0].tlsClientAuth, true);
+  assert.equal(summary.listeners[0].udp, false);
+
+  const chains = buildChainSummaries(summary, {});
+  assert.equal(chains[0].listen, "127.0.0.2");
+  assert.equal(chains[0].clientListen, "127.0.0.1");
+  assert.equal(chains[0].tlsClientAuth, true);
+  assert.match(chains[0].hops[0].detail, /127\.0\.0\.1:27364 → mTLS 127\.0\.0\.2:27364/);
+  assert.equal(chains[1].clientListen, "127.0.0.1");
+  assert.equal(chains[1].expectedIp, "198.51.100.10");
+
+  // Editing listener port/proxy preserves TLS certs, udp: false, and x-client-listen verbatim
+  const updated = mutateUpsertListener(mtlsYaml, {
+    originalName: "general",
+    name: "general",
+    type: "mixed",
+    listen: "127.0.0.2",
+    port: 27368,
+    udp: false,
+  });
+  assert.ok(updated.includes("port: 27368"));
+  assert.ok(updated.includes("certificate: ./local-access/server.pem"));
+  assert.ok(updated.includes("private-key: ./local-access/server.key"));
+  assert.ok(updated.includes("client-auth-cert: ./local-access/client.pem"));
+  assert.ok(updated.includes("x-client-listen: 127.0.0.1"));
+});
+
 test("R6-H1, R6-H2, R6-M1, R6-M2 & R6-M3: whitespace identity guard, redacted state projection, section alias keys, empty-list comments, and provider User-Agent preservation", () => {
   // R6-H1: whitespace-bearing original names never retarget trimmed sibling entries
   const wsYaml = `mixed-port: 7890
