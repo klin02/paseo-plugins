@@ -6,6 +6,7 @@ import {
   SettingsAction,
   SettingsInput,
   SettingsSection,
+  SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { controllerUrlSchema, mihomoSettings, type MihomoSettingsValues } from "../shared/settings.ts";
 
@@ -15,10 +16,19 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const ready = settings.status === "ready";
   const saved: MihomoSettingsValues = ready
     ? settings.values
-    : { configPath: "", controllerUrl: "", secret: "", mihomoBinary: "" };
+    : {
+        configPath: "",
+        controllerUrl: "",
+        secret: "",
+        mihomoBinary: "",
+        defaultLocalIsolation: true,
+      };
   const current = ready && draft?.revision === settings.revision ? draft.values : saved;
 
-  const updateField = (key: keyof MihomoSettingsValues, value: string) => {
+  const updateField = <K extends keyof MihomoSettingsValues>(
+    key: K,
+    value: MihomoSettingsValues[K],
+  ) => {
     if (!ready) return;
     setDraft({
       revision: settings.revision,
@@ -31,7 +41,8 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     current.configPath.trim() !== saved.configPath ||
     current.controllerUrl.trim() !== saved.controllerUrl ||
     current.secret.trim() !== saved.secret ||
-    current.mihomoBinary.trim() !== saved.mihomoBinary;
+    current.mihomoBinary.trim() !== saved.mihomoBinary ||
+    current.defaultLocalIsolation !== saved.defaultLocalIsolation;
 
   return (
     <ScrollView
@@ -79,6 +90,13 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
               disabled={settings.saving}
               onChangeText={(value) => updateField("mihomoBinary", value)}
             />
+            <SettingsSwitch
+              label="新建端口默认开启本机用户隔离（Linux）"
+              hint="默认开启：通过本机 UID 门禁（127.0.0.1）+ Mihomo 后端 mTLS 双向证书（127.0.0.2）阻止同机其他 Linux 用户访问你的代理端口。"
+              value={current.defaultLocalIsolation}
+              disabled={settings.saving}
+              onValueChange={(value) => updateField("defaultLocalIsolation", value)}
+            />
             <SettingsAction
               label={dirty ? "存在未保存的更改" : "配置已同步"}
               hint="全部留空即可自动探测默认安装；修改不会重启 Mihomo。"
@@ -91,6 +109,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     controllerUrl: current.controllerUrl.trim(),
                     secret: current.secret.trim(),
                     mihomoBinary: current.mihomoBinary.trim(),
+                    defaultLocalIsolation: current.defaultLocalIsolation,
                   },
                   settings.revision,
                 );

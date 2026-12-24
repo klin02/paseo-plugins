@@ -24,6 +24,7 @@ export const mihomoSettings = defineSettings({
     controllerUrl: controllerUrlSchema.default(""),
     secret: z.string().trim().default(""),
     mihomoBinary: z.string().trim().default(""),
+    defaultLocalIsolation: z.boolean().default(true),
   }),
 });
 

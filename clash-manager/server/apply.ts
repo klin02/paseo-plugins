@@ -162,6 +162,8 @@ export interface ApplyConfigChangeInput {
   extraSecrets?: ReadonlyArray<string>;
   /** Test hook invoked after mihomo -t validation and right before the pre-commit re-check. */
   beforeCommitHook?: () => Promise<void>;
+  /** Hook invoked after the atomic file write succeeds and immediately before reloadFn runs. */
+  beforeReload?: () => Promise<void>;
 }
 
 export interface ApplyConfigChangeResult {
@@ -233,6 +235,9 @@ export function applyConfigChange(
 
     let reloaded = false;
     let reloadError: string | null = null;
+    if (input.beforeReload) {
+      await input.beforeReload();
+    }
     if (input.reloadFn) {
       try {
         await input.reloadFn(input.paths.configPath, nextRaw);

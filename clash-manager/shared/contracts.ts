@@ -172,6 +172,32 @@ export const chainSummarySchema = z.object({
   hops: z.array(chainHopSchema),
 });
 
+export const localIsolationRouteSchema = z.object({
+  name: z.string(),
+  clientListen: z.string(),
+  backendListen: z.string(),
+  port: z.number(),
+});
+
+export const localIsolationStatusSchema = z.object({
+  supported: z.boolean(),
+  unsupportedReason: z.string().nullable(),
+  platform: z.string(),
+  uid: z.number().nullable(),
+  systemdAvailable: z.boolean(),
+  serviceActive: z.boolean(),
+  serviceEnabled: z.boolean(),
+  helperInstalled: z.boolean(),
+  certsReady: z.boolean(),
+  certExpiresAt: z.string().nullable(),
+  controllerSecretConfigured: z.boolean(),
+  expectedRoutes: z.array(localIsolationRouteSchema),
+  configuredRoutes: z.array(z.string()),
+  inSync: z.boolean(),
+  unisolatedListenerCount: z.number(),
+  hasGlobalMixedPort: z.boolean(),
+});
+
 export const stateOutputSchema = z.object({
   resolved: z.object({
     configPath: z.string(),
@@ -184,7 +210,9 @@ export const stateOutputSchema = z.object({
     configError: z.string().nullable(),
     settingsError: z.string().nullable(),
     revision: z.string(),
+    defaultLocalIsolation: z.boolean(),
   }),
+  localIsolation: localIsolationStatusSchema,
   live: z.object({
     reachable: z.boolean(),
     error: z.string().nullable(),
@@ -444,8 +472,23 @@ export const upsertListenerRpc = defineRpc({
     proxy: z.string().optional(),
     rule: z.string().optional(),
     udp: z.boolean().optional(),
+    localIsolation: z.boolean().optional(),
   }),
   output: mutationResultSchema,
+});
+
+export const manageLocalIsolationRpc = defineRpc({
+  name: "mihomo.isolation.manage",
+  input: z.object({
+    action: z.enum(["enable", "disable", "sync", "rotate-certs"]),
+    revision: z.string().trim().min(1).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    revision: z.string(),
+    message: z.string(),
+    backupPath: z.string().nullable().optional(),
+  }),
 });
 
 export const deleteListenerRpc = defineRpc({
@@ -632,6 +675,7 @@ export const restoreBackupRpc = defineRpc({
 });
 
 export type MihomoState = z.infer<typeof stateOutputSchema>;
+export type LocalIsolationStatus = z.infer<typeof localIsolationStatusSchema>;
 export type ProxyProviderView = z.infer<typeof proxyProviderViewSchema>;
 export type StaticProxyView = z.infer<typeof staticProxyViewSchema>;
 export type ListenerView = z.infer<typeof listenerViewSchema>;

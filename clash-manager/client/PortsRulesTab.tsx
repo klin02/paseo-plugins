@@ -6,6 +6,7 @@ import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import {
   checkEgressRpc,
   deleteListenerRpc,
+  manageLocalIsolationRpc,
   saveRulesRpc,
   selectProxyRpc,
   setModeRpc,
@@ -62,6 +63,8 @@ interface ListenerDraft {
   rule: string;
   initialRule: string;
   udp: boolean;
+  localIsolation: boolean;
+  initialLocalIsolation: boolean;
 }
 
 interface RuleDraft {
@@ -122,9 +125,11 @@ export function PortsRulesTab({
   const upsertGroup = useRpc(upsertGroupRpc);
   const upsertListener = useRpc(upsertListenerRpc);
   const deleteListener = useRpc(deleteListenerRpc);
+  const manageLocalIsolation = useRpc(manageLocalIsolationRpc);
   const saveRules = useRpc(saveRulesRpc);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmDisableIsolation, setConfirmDisableIsolation] = useState(false);
   const [egressResults, setEgressResults] = useState<Record<string, EgressCheckOutput>>({});
   const [confirmDeleteListener, setConfirmDeleteListener] = useState<{
     index: number;
@@ -150,12 +155,14 @@ export function PortsRulesTab({
     name: "",
     type: "mixed",
     listen: "127.0.0.1",
-    port: "7892",
+    port: "27368",
     proxy: "",
     initialProxy: "",
     rule: "",
     initialRule: "",
     udp: true,
+    localIsolation: true,
+    initialLocalIsolation: true,
   });
 
   const [ruleModal, setRuleModal] = useState(false);
@@ -435,23 +442,28 @@ export function PortsRulesTab({
       state.proxies.find((p) => isSelectableEntityName(p.name, p.masked))?.name ??
       state.groups.find((g) => isSelectableEntityName(g.name, g.masked))?.name ??
       "";
+    const defaultIsolated =
+      state.localIsolation.supported && state.resolved.defaultLocalIsolation;
     setListenerDraft({
       openedRevision: state.resolved.revision,
       name: "",
       type: "mixed",
-      listen: "127.0.0.1",
-      port: "7892",
+      listen: defaultIsolated ? "127.0.0.2" : "127.0.0.1",
+      port: "27368",
       proxy: defaultProxy,
       initialProxy: "",
       rule: "",
       initialRule: "",
-      udp: true,
+      udp: !defaultIsolated,
+      localIsolation: defaultIsolated,
+      initialLocalIsolation: defaultIsolated,
     });
     setListenerModal(true);
   }
 
   function openEditListener(listener: ListenerView) {
     listenerSessionRef.current += 1;
+    const isIsolated = Boolean(listener.tlsClientAuth);
     setListenerDraft({
       openedRevision: state.resolved.revision,
       originalName: listener.name,
@@ -467,8 +479,27 @@ export function PortsRulesTab({
       rule: listener.rule,
       initialRule: listener.rule,
       udp: listener.udp !== false,
+      localIsolation: isIsolated,
+      initialLocalIsolation: isIsolated,
     });
     setListenerModal(true);
+  }
+
+  async function handleIsolationAction(action: "enable" | "disable" | "sync" | "rotate-certs") {
+    setBusyKey(`isolation:${action}`);
+    setConfirmDisableIsolation(false);
+    try {
+      const res = await manageLocalIsolation({
+        action,
+        revision: action === "enable" || action === "disable" ? state.resolved.revision : undefined,
+      });
+      toast.show(res.message, { variant: "success" });
+      onRefresh();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyKey(null);
+    }
   }
 
   async function handleSaveListener() {
@@ -490,6 +521,9 @@ export function PortsRulesTab({
       !listenerDraft.originalName || listenerDraft.proxy !== listenerDraft.initialProxy;
     const ruleChanged =
       !listenerDraft.originalName || listenerDraft.rule !== listenerDraft.initialRule;
+    const isolationChanged =
+      !listenerDraft.originalName ||
+      listenerDraft.localIsolation !== listenerDraft.initialLocalIsolation;
     setBusyKey("save-listener");
     try {
       const res = await upsertListener({
@@ -501,7 +535,11 @@ export function PortsRulesTab({
         port,
         proxy: proxyChanged ? listenerDraft.proxy : undefined,
         rule: ruleChanged ? listenerDraft.rule : undefined,
-        udp: listenerDraft.udp,
+        udp: listenerDraft.localIsolation ? false : listenerDraft.udp,
+        localIsolation:
+          state.localIsolation.supported && (isolationChanged || listenerDraft.localIsolation)
+            ? listenerDraft.localIsolation
+            : undefined,
       });
       toast.show(res.message, { variant: res.reloaded ? "success" : "warning" });
       if (listenerSessionRef.current === reqSession) {
@@ -1291,8 +1329,138 @@ export function PortsRulesTab({
     ruleDraft.type.toUpperCase() === "GEOIP" ||
     ruleDraft.type.toUpperCase() === "RULE-SET";
 
+  const iso = state.localIsolation;
+  const needsIsolationEnable =
+    iso.supported &&
+    (iso.unisolatedListenerCount > 0 || iso.hasGlobalMixedPort || iso.expectedRoutes.length === 0);
+
   return (
     <View style={{ gap: 16 }}>
+      {/* Linux Local User Isolation (Per-UID Gate + Backend mTLS) */}
+      {iso.platform === "linux" ? (
+        <Card theme={theme} highlight={iso.supported && iso.inSync && iso.expectedRoutes.length > 0}>
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <Text style={{ color: c.foreground, fontSize: 15, fontWeight: "700" }}>
+                本机用户隔离（UID 门禁 + mTLS）
+              </Text>
+              {!iso.supported ? (
+                <Badge theme={theme} label="当前环境不可用" tone="muted" />
+              ) : iso.expectedRoutes.length > 0 && iso.inSync && !needsIsolationEnable ? (
+                <Badge
+                  theme={theme}
+                  label={`已保护 ${iso.expectedRoutes.length} 个端口 · 仅 UID ${iso.uid ?? "当前用户"}`}
+                  tone="success"
+                />
+              ) : iso.expectedRoutes.length > 0 && !iso.inSync ? (
+                <Badge theme={theme} label="门禁待同步" tone="warning" />
+              ) : (
+                <Badge theme={theme} label="默认推荐开启" tone="warning" />
+              )}
+              {iso.controllerSecretConfigured ? (
+                <Badge theme={theme} label="控制口已设密钥" tone="success" />
+              ) : (
+                <Badge theme={theme} label="控制口未设密钥" tone="warning" />
+              )}
+            </View>
+
+            {iso.supported ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {needsIsolationEnable ? (
+                  <ActionButton
+                    theme={theme}
+                    label={busyKey === "isolation:enable" ? "开启中…" : "一键开启隔离"}
+                    tone="primary"
+                    compact
+                    disabled={!canWrite || busyKey !== null}
+                    onPress={() => void handleIsolationAction("enable")}
+                  />
+                ) : null}
+                {iso.expectedRoutes.length > 0 ? (
+                  <>
+                    <ActionButton
+                      theme={theme}
+                      label={busyKey === "isolation:sync" ? "同步中…" : "同步 / 重启门禁"}
+                      tone={iso.inSync ? "default" : "primary"}
+                      compact
+                      disabled={busyKey !== null}
+                      onPress={() => void handleIsolationAction("sync")}
+                    />
+                    <ActionButton
+                      theme={theme}
+                      label={busyKey === "isolation:rotate-certs" ? "轮换中…" : "轮换证书"}
+                      compact
+                      disabled={!canWrite || busyKey !== null}
+                      onPress={() => void handleIsolationAction("rotate-certs")}
+                    />
+                    {confirmDisableIsolation ? (
+                      <>
+                        <ActionButton
+                          theme={theme}
+                          label={busyKey === "isolation:disable" ? "关闭中…" : "确认关闭隔离"}
+                          tone="danger"
+                          compact
+                          disabled={!canWrite || busyKey !== null}
+                          onPress={() => void handleIsolationAction("disable")}
+                        />
+                        <ActionButton
+                          theme={theme}
+                          label="取消"
+                          compact
+                          disabled={busyKey !== null}
+                          onPress={() => setConfirmDisableIsolation(false)}
+                        />
+                      </>
+                    ) : (
+                      <ActionButton
+                        theme={theme}
+                        label="关闭隔离"
+                        compact
+                        disabled={!canWrite || busyKey !== null}
+                        onPress={() => setConfirmDisableIsolation(true)}
+                      />
+                    )}
+                  </>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+
+          {!iso.supported ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              {iso.unsupportedReason ?? "当前主机不支持本机 UID 门禁服务。"}
+            </Text>
+          ) : (
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                门禁服务：{iso.serviceActive ? "运行中" : "未启动"}
+                {iso.serviceEnabled ? "（开机自启）" : ""} · 证书：
+                {iso.certsReady
+                  ? iso.certExpiresAt
+                    ? `有效至 ${iso.certExpiresAt.slice(0, 10)}`
+                    : "已就绪"
+                  : "未生成"}
+                {" · "}
+                {iso.expectedRoutes.length > 0
+                  ? `路由：${iso.expectedRoutes.map((r) => `${r.clientListen}:${r.port}→${r.backendListen}`).join("，")}`
+                  : "尚未配置隔离端口（新建端口默认启用隔离，或点击「一键开启隔离」转换现有端口）"}
+              </Text>
+              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                数据面由独立 systemd 用户服务托管，重载或重启 Paseo 插件不会断开代理连接；增删改端口时自动同步门禁路由。
+              </Text>
+            </View>
+          )}
+        </Card>
+      ) : null}
+
       {/* Dedicated Application Ports */}
       <SectionTitle
         theme={theme}
@@ -1588,6 +1756,26 @@ export function PortsRulesTab({
               value={listenerDraft.rule}
               onChangeText={(value) => setListenerDraft((prev) => ({ ...prev, rule: value }))}
             />
+            {state.localIsolation.supported ? (
+              <ToggleRow
+                theme={theme}
+                label="本机用户隔离（仅当前 Linux 用户可访问）"
+                hint={
+                  listenerDraft.localIsolation
+                    ? `已开启：客户端免密码连 127.0.0.1:${listenerDraft.port || "<端口>"}（内核核验 UID=${state.localIsolation.uid ?? "当前用户"}）→ 后端 mTLS 127.0.0.2:${listenerDraft.port || "<端口>"}。`
+                    : "已关闭：Mihomo 直接监听 127.0.0.1，同机其他 Linux 用户也可连接此端口。"
+                }
+                value={listenerDraft.localIsolation}
+                onValueChange={(val) =>
+                  setListenerDraft((prev) => ({
+                    ...prev,
+                    localIsolation: val,
+                    listen: val ? "127.0.0.2" : "127.0.0.1",
+                    udp: val ? false : prev.udp,
+                  }))
+                }
+              />
+            ) : null}
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
               <ActionButton
                 theme={theme}

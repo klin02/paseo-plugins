@@ -3891,6 +3891,7 @@ export function mutateUpsertListener(
     proxy?: string;
     rule?: string;
     udp?: boolean;
+    localIsolation?: boolean;
   },
   extraRedactions?: ReadonlyMap<string, string>,
 ): string {
@@ -3953,8 +3954,32 @@ export function mutateUpsertListener(
 
   entry.set("name", targetName);
   entry.set("type", input.type);
-  entry.set("listen", input.listen.trim());
-  entry.set("port", input.port);
+  if (input.localIsolation === true) {
+    entry.set("listen", "127.0.0.2");
+    entry.set("port", input.port);
+    entry.set("udp", false);
+    entry.set("certificate", "./local-access/server.pem");
+    entry.set("private-key", "./local-access/server.key");
+    entry.set("client-auth-cert", "./local-access/client.pem");
+    entry.set("x-client-listen", "127.0.0.1");
+  } else if (input.localIsolation === false) {
+    entry.set("listen", input.listen.trim() === "127.0.0.2" ? "127.0.0.1" : input.listen.trim());
+    entry.set("port", input.port);
+    entry.delete("certificate");
+    entry.delete("private-key");
+    entry.delete("client-auth-cert");
+    entry.delete("client-auth-type");
+    entry.delete("x-client-listen");
+    if (input.udp !== undefined) {
+      entry.set("udp", input.udp);
+    }
+  } else {
+    entry.set("listen", input.listen.trim());
+    entry.set("port", input.port);
+    if (input.udp !== undefined) {
+      entry.set("udp", input.udp);
+    }
+  }
   if (input.proxy !== undefined) {
     const existingProxy = asString(entry.get("proxy"), "");
     if (input.proxy === existingProxy) {
@@ -3991,9 +4016,6 @@ export function mutateUpsertListener(
       setOrDelete(entry, "rule", input.rule);
     }
   }
-  if (input.udp !== undefined) {
-    entry.set("udp", input.udp);
-  }
 
   if (existingIndex === -1) {
     listeners.add(entry);
@@ -4001,6 +4023,100 @@ export function mutateUpsertListener(
   if (originalName && originalName !== targetName) {
     renameReferences(doc, root, referencedAnchors, originalName, targetName, "listener", extraRedactions);
   }
+  return doc.toString();
+}
+
+/**
+ * Enable or disable Linux per-UID gate + backend mTLS isolation across all editable listeners
+ * (and migrate global `mixed-port` into an isolated `general` listener when enabling).
+ */
+export function mutateSetAllLocalIsolation(
+  raw: string,
+  opts: { enable: boolean; generatedSecret?: string },
+): string {
+  const { doc, root, referencedAnchors } = parseEditableDocument(raw);
+  assertNoMergeInheritance(root, "配置根节点");
+  const listeners = ensureSeqSection(doc, root, referencedAnchors, "listeners");
+
+  if (opts.enable) {
+    const mixedPortNode = root.get("mixed-port", true);
+    const mixedPortVal = asNumberOrNull(root.get("mixed-port"));
+    if (mixedPortVal !== null && mixedPortVal >= 1 && mixedPortVal <= 65535) {
+      if (mixedPortNode) {
+        assertNoSharedAnchors(mixedPortNode, referencedAnchors, "mixed-port");
+      }
+      const existingPortHit = listeners.items.some(
+        (item) => isMap(item) && asNumberOrNull(item.get("port")) === mixedPortVal,
+      );
+      root.delete("mixed-port");
+      if (!existingPortHit) {
+        const existingNames = new Set(
+          listeners.items
+            .map((item) => (isMap(item) ? asString(asRecord(item.toJS(doc))["name"]) : ""))
+            .filter(Boolean),
+        );
+        let genName = "general";
+        let suffix = 2;
+        while (existingNames.has(genName)) {
+          genName = `general-${suffix}`;
+          suffix += 1;
+        }
+        const genEntry = doc.createNode({
+          name: genName,
+          type: "mixed",
+          listen: "127.0.0.2",
+          port: mixedPortVal,
+          udp: false,
+          certificate: "./local-access/server.pem",
+          "private-key": "./local-access/server.key",
+          "client-auth-cert": "./local-access/client.pem",
+          "x-client-listen": "127.0.0.1",
+        }) as YAMLMap;
+        listeners.items.unshift(genEntry);
+      }
+    }
+
+    let enabledCount = 0;
+    for (const item of listeners.items) {
+      if (!isMap(item)) continue;
+      const lType = asString(item.get("type"), "mixed").toLowerCase();
+      if (!EDITABLE_LISTENER_TYPES.has(lType)) continue;
+      const lName = asString(asRecord(item.toJS(doc))["name"], "listener");
+      assertNoSharedAnchors(item, referencedAnchors, `监听器「${lName}」`);
+      item.set("listen", "127.0.0.2");
+      item.set("udp", false);
+      item.set("certificate", "./local-access/server.pem");
+      item.set("private-key", "./local-access/server.key");
+      item.set("client-auth-cert", "./local-access/client.pem");
+      item.set("x-client-listen", "127.0.0.1");
+      enabledCount += 1;
+    }
+    if (enabledCount === 0) {
+      throw new Error("未找到可开启隔离的 mixed/http/socks 监听端口，请先添加一个端口。");
+    }
+
+    const existingSecret = asString(root.get("secret"), "").trim();
+    if (!existingSecret && opts.generatedSecret) {
+      root.set("secret", opts.generatedSecret);
+    }
+  } else {
+    for (const item of listeners.items) {
+      if (!isMap(item)) continue;
+      const hasClientListen = Boolean(asString(item.get("x-client-listen"), "").trim());
+      const hasClientCert = Boolean(asString(item.get("client-auth-cert"), "").trim());
+      if (!hasClientListen && !hasClientCert) continue;
+      const lName = asString(asRecord(item.toJS(doc))["name"], "listener");
+      assertNoSharedAnchors(item, referencedAnchors, `监听器「${lName}」`);
+      const restoredListen = asString(item.get("x-client-listen"), "").trim() || "127.0.0.1";
+      item.set("listen", restoredListen);
+      item.delete("certificate");
+      item.delete("private-key");
+      item.delete("client-auth-cert");
+      item.delete("client-auth-type");
+      item.delete("x-client-listen");
+    }
+  }
+
   return doc.toString();
 }
 

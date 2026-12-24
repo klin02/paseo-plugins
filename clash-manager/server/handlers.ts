@@ -13,6 +13,7 @@ import {
   getRawYamlRpc,
   getStateRpc,
   listBackupsRpc,
+  manageLocalIsolationRpc,
   reloadConfigRpc,
   restoreBackupRpc,
   revealSecretRpc,
@@ -40,6 +41,16 @@ import {
 } from "./apply.ts";
 import { checkProxyEgress } from "./egress.ts";
 import {
+  createDefaultIsolationDeps,
+  deriveIsolatedRoutes,
+  ensureMtlsCertificates,
+  inspectLocalIsolationStatus,
+  rotateMtlsCertificates,
+  stopLocalAccessService,
+  syncLocalAccessService,
+  type LocalIsolationDeps,
+} from "./local-isolation.ts";
+import {
   createMihomoApi,
   type LiveProxyEntry,
   type LiveRuleEntry,
@@ -57,6 +68,7 @@ import {
   mutateDeleteRuleProvider,
   mutateMode,
   mutateRules,
+  mutateSetAllLocalIsolation,
   mutateUpsertGroup,
   mutateUpsertListener,
   mutateUpsertProvider,
@@ -244,6 +256,7 @@ function requireValidContext(
 
 async function buildFullState(
   settingsStore: PluginSettings<typeof mihomoSettings.schema>,
+  isolationDeps: LocalIsolationDeps,
 ): Promise<MihomoState> {
   const ctx = await loadContext(settingsStore);
   if (ctx.settingsError || !ctx.paths) {
@@ -259,6 +272,25 @@ async function buildFullState(
         configError: null,
         settingsError: ctx.settingsError ?? "插件连接设置无效。",
         revision: "",
+        defaultLocalIsolation: true,
+      },
+      localIsolation: {
+        supported: false,
+        unsupportedReason: ctx.settingsError ?? "插件连接设置无效。",
+        platform: isolationDeps.platform,
+        uid: isolationDeps.uid,
+        systemdAvailable: false,
+        serviceActive: false,
+        serviceEnabled: false,
+        helperInstalled: false,
+        certsReady: false,
+        certExpiresAt: null,
+        controllerSecretConfigured: false,
+        expectedRoutes: [],
+        configuredRoutes: [],
+        inSync: false,
+        unisolatedListenerCount: 0,
+        hasGlobalMixedPort: false,
       },
       live: {
         reachable: false,
@@ -554,6 +586,11 @@ async function buildFullState(
   });
 
   const chains = buildChainSummaries(parsed, liveProxies, effectiveRedactionMap);
+  const localIsolation = await inspectLocalIsolationStatus(
+    paths.configDir,
+    summary,
+    isolationDeps,
+  );
 
   return {
     resolved: {
@@ -567,7 +604,9 @@ async function buildFullState(
       configError,
       settingsError: null,
       revision: summary ? parsed.revision : "",
+      defaultLocalIsolation: ctx.settings?.defaultLocalIsolation ?? true,
     },
+    localIsolation,
     live: {
       reachable,
       error: safeLiveError,
@@ -593,7 +632,9 @@ async function buildFullState(
 export function registerMihomoHandlers(
   server: PluginServerContext,
   settingsStore: PluginSettings<typeof mihomoSettings.schema>,
+  isolationDepsOverride?: Partial<LocalIsolationDeps>,
 ) {
+  const isolationDeps = createDefaultIsolationDeps(isolationDepsOverride);
   const getApi = async (requireLiveController = true) => {
     const ctx = await loadContext(settingsStore);
     const { paths } = requireValidContext(ctx, { requireLiveController });
@@ -654,7 +695,7 @@ export function registerMihomoHandlers(
     };
   };
 
-  server.handle(getStateRpc, async () => buildFullState(settingsStore));
+  server.handle(getStateRpc, async () => buildFullState(settingsStore, isolationDeps));
 
   server.handle(revealSecretRpc, async ({ kind, name, revision }) => {
     const ctx = await loadContext(settingsStore);
@@ -864,22 +905,92 @@ export function registerMihomoHandlers(
     });
   });
 
+  const syncGateAfterDiskChange = async (
+    configPath: string,
+    configDir: string,
+    extraRedactions: ReadonlyMap<string, string> | undefined,
+    opts?: { forceRestart?: boolean },
+  ) => {
+    const nextRaw = await readFile(configPath, "utf8");
+    const nextSummary = parseConfigSummary(nextRaw, configPath, extraRedactions);
+    const nextRoutes = deriveIsolatedRoutes(nextSummary);
+    return syncLocalAccessService(configDir, nextRoutes, isolationDeps, opts);
+  };
+
   server.handle(upsertListenerRpc, async (input) => {
-    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
-    return applyConfigChange({
-      paths,
-      expectedRevision: input.revision,
-      reason: `listener-${input.name}`,
-      transform: (currentRaw) => mutateUpsertListener(currentRaw, input, extraRedactions),
-      reloadFn: reloadFromValidated,
-      extraRedactions,
-      extraSecrets: explicitSecrets,
-    });
+    const { ctx, paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
+    const prevRoutes = deriveIsolatedRoutes(ctx.summary);
+    const targetOriginal = input.originalName || input.name;
+    const prevListener = ctx.summary?.rawTopology.listeners.find(
+      (l) => l.rawName === targetOriginal,
+    );
+    const wasIsolated = Boolean(prevListener?.tlsClientAuth);
+    const willBeIsolated =
+      input.localIsolation === true || (input.localIsolation === undefined && wasIsolated);
+
+    if (willBeIsolated) {
+      await ensureMtlsCertificates(paths.configDir, isolationDeps);
+    }
+
+    // If turning OFF isolation on an existing isolated listener, release 127.0.0.1:<port>
+    // from the UID gate right after validation + atomic write and right before Mihomo reloads.
+    const releasingGatePort =
+      wasIsolated &&
+      input.localIsolation === false &&
+      prevRoutes.length > 0 &&
+      isolationDeps.platform === "linux";
+    let gateStoppedForHandover = false;
+
+    let result;
+    try {
+      result = await applyConfigChange({
+        paths,
+        expectedRevision: input.revision,
+        reason: `listener-${input.name}`,
+        transform: (currentRaw) => mutateUpsertListener(currentRaw, input, extraRedactions),
+        beforeReload: releasingGatePort
+          ? async () => {
+              await stopLocalAccessService(isolationDeps);
+              gateStoppedForHandover = true;
+            }
+          : undefined,
+        reloadFn: reloadFromValidated,
+        extraRedactions,
+        extraSecrets: explicitSecrets,
+      });
+    } catch (err) {
+      if (gateStoppedForHandover && prevRoutes.length > 0) {
+        await syncLocalAccessService(paths.configDir, prevRoutes, isolationDeps).catch(() => {});
+      }
+      throw err;
+    }
+
+    if (gateStoppedForHandover && !result.reloaded && prevRoutes.length > 0) {
+      await syncLocalAccessService(paths.configDir, prevRoutes, isolationDeps).catch(() => {});
+      return result;
+    }
+
+    if (isolationDeps.platform === "linux" && result.reloaded && (prevRoutes.length > 0 || willBeIsolated)) {
+      try {
+        const synced = await syncGateAfterDiskChange(
+          paths.configPath,
+          paths.configDir,
+          extraRedactions,
+        );
+        result.message = synced.active
+          ? `${result.message}（本机 UID 门禁已同步，保护 ${synced.routeCount} 个端口）`
+          : `${result.message}（已关闭无路由的本机 UID 门禁）`;
+      } catch (err) {
+        result.message = `${result.message}；但本机 UID 门禁同步失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    return result;
   });
 
   server.handle(deleteListenerRpc, async ({ revision, name }) => {
-    const { paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
-    return applyConfigChange({
+    const { ctx, paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi();
+    const prevRoutes = deriveIsolatedRoutes(ctx.summary);
+    const result = await applyConfigChange({
       paths,
       expectedRevision: revision,
       reason: `del-listener-${name}`,
@@ -888,6 +999,149 @@ export function registerMihomoHandlers(
       extraRedactions,
       extraSecrets: explicitSecrets,
     });
+    if (isolationDeps.platform === "linux" && result.reloaded && prevRoutes.length > 0) {
+      try {
+        const synced = await syncGateAfterDiskChange(
+          paths.configPath,
+          paths.configDir,
+          extraRedactions,
+        );
+        result.message = synced.active
+          ? `${result.message}（本机 UID 门禁已同步，保护 ${synced.routeCount} 个端口）`
+          : `${result.message}（已停止本机 UID 门禁）`;
+      } catch (err) {
+        result.message = `${result.message}；但本机 UID 门禁同步失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    return result;
+  });
+
+  server.handle(manageLocalIsolationRpc, async ({ action, revision }) => {
+    const { ctx, paths, extraRedactions, explicitSecrets, reloadFromValidated } = await getApi(true);
+    if (isolationDeps.platform !== "linux") {
+      throw new Error("本机按用户 UID 隔离仅支持 Linux 主机。");
+    }
+
+    if (action === "sync") {
+      const currentRoutes = deriveIsolatedRoutes(ctx.summary);
+      const synced = await syncLocalAccessService(
+        paths.configDir,
+        currentRoutes,
+        isolationDeps,
+        { forceRestart: true },
+      );
+      return {
+        ok: true,
+        revision: ctx.summary?.revision ?? "",
+        message: synced.active
+          ? `本机 UID 门禁已同步并重启（保护 ${synced.routeCount} 个端口）。`
+          : "当前无 mTLS 隔离端口，已停止本机 UID 门禁服务。",
+      };
+    }
+
+    if (action === "rotate-certs") {
+      const currentRoutes = deriveIsolatedRoutes(ctx.summary);
+      if (currentRoutes.length === 0) {
+        throw new Error("当前没有启用 mTLS 隔离的监听端口，无需轮换证书。");
+      }
+      await rotateMtlsCertificates(paths.configDir, isolationDeps);
+      await validatedReloadConfig({
+        paths,
+        reloadFn: reloadFromValidated,
+        extraRedactions,
+        extraSecrets: explicitSecrets,
+      });
+      await syncLocalAccessService(paths.configDir, currentRoutes, isolationDeps, {
+        forceRestart: true,
+      });
+      return {
+        ok: true,
+        revision: ctx.summary?.revision ?? "",
+        message: `mTLS 证书已轮换，Mihomo 与本机 UID 门禁（${currentRoutes.length} 个端口）均已重载生效。`,
+      };
+    }
+
+    if (!revision) {
+      throw new Error("修改配置需要提供当前配置 revision，请刷新后重试。");
+    }
+
+    if (action === "enable") {
+      await ensureMtlsCertificates(paths.configDir, isolationDeps);
+      const generatedSecret = randomBytes(32).toString("hex");
+      const res = await applyConfigChange({
+        paths,
+        expectedRevision: revision,
+        reason: "enable-local-isolation",
+        transform: (currentRaw) =>
+          mutateSetAllLocalIsolation(currentRaw, { enable: true, generatedSecret }),
+        reloadFn: reloadFromValidated,
+        extraRedactions,
+        extraSecrets: [...explicitSecrets, generatedSecret],
+      });
+      if (!res.reloaded) {
+        return {
+          ok: true,
+          revision: res.revision,
+          backupPath: res.backupPath,
+          message: `本机用户隔离配置已写入，但 Mihomo 重载失败（${res.reloadError ?? "未知错误"}），暂未启动 UID 门禁以避免端口冲突；请在 Mihomo 重载后点击「同步/重启门禁」。`,
+        };
+      }
+      const synced = await syncGateAfterDiskChange(
+        paths.configPath,
+        paths.configDir,
+        extraRedactions,
+        { forceRestart: true },
+      );
+      return {
+        ok: true,
+        revision: res.revision,
+        backupPath: res.backupPath,
+        message: `已开启本机用户隔离（仅 UID ${isolationDeps.uid ?? "当前用户"} 可访问），保护 ${synced.routeCount} 个端口。`,
+      };
+    }
+
+    // action === "disable": validate & write atomically first, stop UID gate immediately before
+    // Mihomo reloads so 127.0.0.1 ports are free, and restore gate if reload fails.
+    const prevRoutes = deriveIsolatedRoutes(ctx.summary);
+    let gateStoppedForHandover = false;
+    try {
+      const res = await applyConfigChange({
+        paths,
+        expectedRevision: revision,
+        reason: "disable-local-isolation",
+        transform: (rawNow) => mutateSetAllLocalIsolation(rawNow, { enable: false }),
+        beforeReload: async () => {
+          await stopLocalAccessService(isolationDeps);
+          gateStoppedForHandover = true;
+        },
+        reloadFn: reloadFromValidated,
+        extraRedactions,
+        extraSecrets: explicitSecrets,
+      });
+      if (!res.reloaded) {
+        if (gateStoppedForHandover && prevRoutes.length > 0) {
+          await syncLocalAccessService(paths.configDir, prevRoutes, isolationDeps).catch(() => {});
+        }
+        return {
+          ok: true,
+          revision: res.revision,
+          backupPath: res.backupPath,
+          message: `配置已写入，但 Mihomo 重载失败（${res.reloadError ?? "未知错误"}），已恢复原 UID 门禁以避免断网。`,
+        };
+      }
+      await syncLocalAccessService(paths.configDir, [], isolationDeps);
+      return {
+        ok: true,
+        revision: res.revision,
+        backupPath: res.backupPath,
+        message: "已关闭本机用户隔离，监听端口已恢复直接绑定 127.0.0.1（控制口密钥已保留）。",
+      };
+    } catch (err) {
+      if (gateStoppedForHandover && prevRoutes.length > 0) {
+        await syncLocalAccessService(paths.configDir, prevRoutes, isolationDeps).catch(() => {});
+      }
+      throw err;
+    }
   });
 
   server.handle(upsertGroupRpc, async (input) => {

@@ -16,6 +16,7 @@ import {
   deleteRuleProviderRpc,
   getRawYamlRpc,
   getStateRpc,
+  manageLocalIsolationRpc,
   reloadConfigRpc,
   revealSecretRpc,
   saveRawYamlRpc,
@@ -36,12 +37,18 @@ import { computeRevision } from "../server/yaml-config.ts";
 import { resolveMihomoBinary } from "../server/paths.ts";
 import type { mihomoSettings, MihomoSettingsValues } from "../shared/settings.ts";
 import { registerMihomoHandlers } from "../server/handlers.ts";
+import { createDefaultIsolationDeps, type ExecResult, type LocalIsolationDeps } from "../server/local-isolation.ts";
+
+type TestSettingsInput = Omit<MihomoSettingsValues, "defaultLocalIsolation"> & {
+  defaultLocalIsolation?: boolean;
+};
 
 function createHarness(
   readState: () => Promise<
-    | { status: "ready"; values: MihomoSettingsValues; revision: string }
+    | { status: "ready"; values: TestSettingsInput; revision: string }
     | { status: "invalid"; error: string; revision: string }
   >,
+  isolationDepsOverride?: Partial<LocalIsolationDeps>,
 ) {
   const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
   const server = {
@@ -50,10 +57,22 @@ function createHarness(
     },
   } as unknown as PluginServerContext;
   const settingsStore = {
-    read: readState,
+    read: async () => {
+      const res = await readState();
+      if (res.status === "ready") {
+        return {
+          ...res,
+          values: {
+            defaultLocalIsolation: true,
+            ...res.values,
+          },
+        };
+      }
+      return res;
+    },
   } as unknown as PluginSettings<typeof mihomoSettings.schema>;
 
-  registerMihomoHandlers(server, settingsStore);
+  registerMihomoHandlers(server, settingsStore, isolationDepsOverride);
   return {
     invoke: async <T>(contract: { name: string }, input: unknown): Promise<T> => {
       const fn = handlers.get(contract.name);
@@ -1861,6 +1880,182 @@ rules:
     const afterDisk = await readFile(configPath, "utf8");
     assert.ok(afterDisk.includes("- DOMAIN,one.example,alice:pw"));
     assert.ok(afterDisk.includes("- MATCH,abcd.yaml"));
+  } finally {
+    ctrl.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Local user isolation RPC lifecycle: enable, port edit auto-sync, rotate-certs, and disable with port handover", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-clash-iso-rpc-"));
+  const homeDir = join(dir, "home");
+  const configDir = join(homeDir, ".config", "mihomo");
+  const configPath = join(configDir, "config.yaml");
+  const mihomoBin = join(dir, "ok-mihomo");
+
+  await writeFile(mihomoBin, "#!/usr/bin/env sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
+
+  let reloadCount = 0;
+  const ctrl = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "PUT" && url.startsWith("/configs")) {
+      reloadCount += 1;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (url === "/version") res.end(JSON.stringify({ version: "1.19.0", meta: true }));
+    else if (url === "/configs") res.end(JSON.stringify({ mode: "rule", "allow-lan": false }));
+    else if (url === "/proxies") res.end(JSON.stringify({ proxies: {} }));
+    else if (url === "/providers/proxies") res.end(JSON.stringify({ providers: {} }));
+    else if (url === "/providers/rules") res.end(JSON.stringify({ providers: {} }));
+    else if (url === "/rules") res.end(JSON.stringify({ rules: [] }));
+    else res.end(JSON.stringify({}));
+  });
+  await new Promise<void>((resolve) => ctrl.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ctrl.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  let serviceActive = false;
+  let serviceEnabled = false;
+  const events: string[] = [];
+  const realDeps = createDefaultIsolationDeps({ homeDir });
+
+  try {
+    await import("node:fs/promises").then((fs) => fs.mkdir(configDir, { recursive: true }));
+    const initialYaml = `mixed-port: 27364
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+external-controller: 127.0.0.1:${port}
+listeners:
+  - name: app
+    type: mixed
+    listen: 127.0.0.1
+    port: 27365
+rules:
+  - MATCH,DIRECT
+`;
+    await writeFile(configPath, initialYaml, { encoding: "utf8", mode: 0o600 });
+
+    const harness = createHarness(
+      async () => ({
+        status: "ready",
+        revision: "r1",
+        values: {
+          configPath,
+          controllerUrl: "",
+          secret: "",
+          mihomoBinary: mihomoBin,
+          defaultLocalIsolation: true,
+        },
+      }),
+      {
+        platform: "linux",
+        homeDir,
+        uid: 1000,
+        execCmd: async (cmd, args): Promise<ExecResult> => {
+          if (cmd === realDeps.opensslBin || cmd === realDeps.pythonBin) {
+            return realDeps.execCmd(cmd, args);
+          }
+          if (cmd === "systemctl") {
+            const action = args[1] ?? "";
+            events.push(`systemctl:${action}`);
+            if (action === "is-active") {
+              return { stdout: serviceActive ? "active\n" : "inactive\n", stderr: "", exitCode: serviceActive ? 0 : 3 };
+            }
+            if (action === "is-enabled") {
+              return { stdout: serviceEnabled ? "enabled\n" : "disabled\n", stderr: "", exitCode: serviceEnabled ? 0 : 1 };
+            }
+            if (action === "enable") serviceEnabled = true;
+            if (action === "disable") serviceEnabled = false;
+            if (action === "restart" || action === "start") serviceActive = true;
+            if (action === "stop") serviceActive = false;
+            return { stdout: "", stderr: "", exitCode: 0 };
+          }
+          return { stdout: "", stderr: "unexpected", exitCode: 1 };
+        },
+        verifyPortOpen: async () => true,
+      },
+    );
+
+    // 1) Initial state shows supported + defaultLocalIsolation === true + 1 unisolated listener + mixed-port
+    const s0 = await harness.invoke<{
+      resolved: { revision: string; defaultLocalIsolation: boolean };
+      localIsolation: {
+        supported: boolean;
+        serviceActive: boolean;
+        unisolatedListenerCount: number;
+        hasGlobalMixedPort: boolean;
+      };
+    }>(getStateRpc, {});
+    assert.equal(s0.resolved.defaultLocalIsolation, true);
+    assert.equal(s0.localIsolation.supported, true);
+    assert.equal(s0.localIsolation.serviceActive, false);
+    assert.equal(s0.localIsolation.unisolatedListenerCount, 1);
+    assert.equal(s0.localIsolation.hasGlobalMixedPort, true);
+
+    // 2) Enable isolation: creates certs, migrates mixed-port & listeners, adds secret, starts gate
+    const enabled = await harness.invoke<{ ok: boolean; revision: string }>(
+      manageLocalIsolationRpc,
+      { action: "enable", revision: s0.resolved.revision },
+    );
+    assert.equal(enabled.ok, true);
+    assert.equal(serviceActive, true);
+    assert.equal(serviceEnabled, true);
+
+    const s1 = await harness.invoke<{
+      resolved: { revision: string; hasSecret: boolean };
+      localIsolation: { inSync: boolean; expectedRoutes: Array<{ port: number }> };
+    }>(getStateRpc, {});
+    assert.equal(s1.resolved.hasSecret, true);
+    assert.equal(s1.localIsolation.inSync, true);
+    assert.deepEqual(
+      s1.localIsolation.expectedRoutes.map((r) => r.port),
+      [27364, 27365],
+    );
+
+    // 3) Editing isolated listener port auto-syncs gate routes to new port
+    const edited = await harness.invoke<{ ok: boolean; revision: string }>(upsertListenerRpc, {
+      revision: s1.resolved.revision,
+      originalName: "app",
+      name: "app",
+      type: "mixed",
+      listen: "127.0.0.2",
+      port: 27368,
+      localIsolation: true,
+    });
+    assert.equal(edited.ok, true);
+    const s2 = await harness.invoke<{
+      resolved: { revision: string };
+      localIsolation: { inSync: boolean; expectedRoutes: Array<{ port: number }> };
+    }>(getStateRpc, {});
+    assert.equal(s2.localIsolation.inSync, true);
+    assert.deepEqual(
+      s2.localIsolation.expectedRoutes.map((r) => r.port),
+      [27364, 27368],
+    );
+
+    // 4) Rotate certs reloads Mihomo and restarts gate
+    const reloadsBefore = reloadCount;
+    const rotated = await harness.invoke<{ ok: boolean }>(manageLocalIsolationRpc, {
+      action: "rotate-certs",
+    });
+    assert.equal(rotated.ok, true);
+    assert.ok(reloadCount > reloadsBefore);
+
+    // 5) Disable isolation stops gate BEFORE reload and restores 127.0.0.1 listeners
+    const disabled = await harness.invoke<{ ok: boolean }>(manageLocalIsolationRpc, {
+      action: "disable",
+      revision: s2.resolved.revision,
+    });
+    assert.equal(disabled.ok, true);
+    assert.equal(serviceActive, false);
+    const afterDisk = await readFile(configPath, "utf8");
+    assert.ok(afterDisk.includes("listen: 127.0.0.1"));
+    assert.ok(!afterDisk.includes("client-auth-cert:"));
+    assert.ok(events.includes("systemctl:stop"));
   } finally {
     ctrl.close();
     await rm(dir, { recursive: true, force: true });
