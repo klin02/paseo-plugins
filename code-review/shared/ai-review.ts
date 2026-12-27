@@ -20,11 +20,20 @@ export const diffSourceSchema = z.discriminatedUnion("kind", [
 
 export type DiffSource = z.infer<typeof diffSourceSchema>;
 
+export const sectionGitTargetSchema = z.object({
+  worktree: z.string().min(1).optional(),
+  branch: z.string().min(1).optional(),
+  baseBranch: z.string().min(1).optional(),
+});
+
+export type SectionGitTarget = z.infer<typeof sectionGitTargetSchema>;
+
 export const reviewSectionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   directory: z.string().min(1),
   source: diffSourceSchema,
+  git: sectionGitTargetSchema.optional(),
   files: z.array(z.string().min(1)).optional(),
   summary: z.string().optional(),
 });
@@ -220,12 +229,28 @@ export const aiReviewDeleteRpc = defineRpc({
   output: z.object({ deleted: z.boolean() }),
 });
 
+export const gitRepoTargetInputSchema = z.object({
+  label: z.string().optional(),
+  directory: z.string().min(1),
+  worktree: z.string().min(1).optional(),
+  branch: z.string().min(1).optional(),
+  baseBranch: z.string().min(1).optional(),
+  fromAi: z.boolean().optional(),
+});
+
+export type GitRepoTargetInput = z.infer<typeof gitRepoTargetInputSchema>;
+
 export const workspaceGitRepoSchema = z.object({
+  id: z.string(),
+  label: z.string(),
   relativePath: z.string(),
   directory: z.string(),
   branch: z.string(),
-  dirtyCount: z.number().int().nonnegative(),
-  aheadCount: z.number().int().nonnegative(),
+  pickedHead: z.string().optional(),
+  pickedBase: z.string().optional(),
+  requestedRefLabel: z.string().optional(),
+  fromAi: z.boolean().optional(),
+  isWorktree: z.boolean().optional(),
 });
 
 export type WorkspaceGitRepo = z.infer<typeof workspaceGitRepoSchema>;
@@ -234,7 +259,9 @@ export const aiReviewGitReposRpc = defineRpc({
   name: "ai-review.git-repos",
   input: z.object({
     workspaceDirectory: z.string().min(1),
+    targets: z.array(gitRepoTargetInputSchema).optional(),
     extraDirectories: z.array(z.string()).optional(),
+    scanWorkspace: z.boolean().optional(),
   }),
   output: z.object({
     repos: z.array(workspaceGitRepoSchema),

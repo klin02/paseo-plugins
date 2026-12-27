@@ -1902,8 +1902,18 @@ export function SectionDiffView({
           ) : null}
           <View style={styles.dirBadge}>
             <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
-            <Text style={styles.dirText}>{section.directory}</Text>
+            <Text style={styles.dirText}>{section.git?.worktree ?? section.directory}</Text>
           </View>
+          {section.git?.baseBranch !== undefined || section.git?.branch !== undefined ? (
+            <View style={styles.dirBadge}>
+              <Icon name="GitBranch" size={12} color={theme.colors.accent} />
+              <Text style={styles.dirText}>
+                {section.git.baseBranch !== undefined && section.git.branch !== undefined
+                  ? `${section.git.baseBranch}..${section.git.branch}`
+                  : section.git.branch ?? `vs ${section.git.baseBranch ?? ""}`}
+              </Text>
+            </View>
+          ) : null}
           <Text style={styles.sourceText}>{sourceBadgeLabel(section.source)}</Text>
           {section.files !== undefined && section.files.length > 0 ? (
             <Text style={styles.sourceText}>· 限定 {String(section.files.length)} 个文件</Text>

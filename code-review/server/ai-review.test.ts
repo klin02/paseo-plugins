@@ -153,30 +153,68 @@ describe("discoverWorkspaceGitRepos", () => {
     }
   });
 
-  it("discovers nested git sub-repositories and reports branch and dirty counts", async () => {
+  it("resolves explicit AI worktree/branch targets without blind-scanning worktrees/ or jobs/", async () => {
     const parent = mkdtempSync(join(tmpdir(), "ai-review-repos-"));
     dirs.push(parent);
 
     const repoA = join(parent, "XiangShan");
-    const repoB = join(parent, "XiangShan", "utility");
+    const wtNoise = join(parent, "worktrees", "old-run");
+    const wtActive = join(parent, "worktrees", "active-layer");
 
     initRepo(repoA);
-    writeFileSync(join(repoA, ".gitignore"), "utility/\n");
-    writeFileSync(join(repoA, "README.md"), "a\n");
+    writeFileSync(join(repoA, "README.md"), "base\n");
     execFileSync("git", ["add", "."], { cwd: repoA });
     execFileSync("git", ["commit", "-q", "-m", "init a"], { cwd: repoA });
-    writeFileSync(join(repoA, "README.md"), "a changed\n");
+    const baseBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: repoA,
+      encoding: "utf8",
+    }).trim();
 
-    initRepo(repoB);
-    writeFileSync(join(repoB, "Util.scala"), "object U\n");
-    execFileSync("git", ["add", "."], { cwd: repoB });
-    execFileSync("git", ["commit", "-q", "-m", "init b"], { cwd: repoB });
+    // Create a real git worktree on a new local branch under worktrees/active-layer
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/layers", wtActive], { cwd: repoA });
+    writeFileSync(join(wtActive, "README.md"), "updated on layer branch\n");
+    execFileSync("git", ["add", "."], { cwd: wtActive });
+    execFileSync("git", ["commit", "-q", "-m", "layer change"], { cwd: wtActive });
 
-    const { repos } = await discoverWorkspaceGitRepos({ workspaceDirectory: parent });
+    // Create unrelated noise repo under worktrees/old-run (must be skipped during workspace scan)
+    initRepo(wtNoise);
+    writeFileSync(join(wtNoise, "old.txt"), "noise\n");
+    execFileSync("git", ["add", "."], { cwd: wtNoise });
+    execFileSync("git", ["commit", "-q", "-m", "old"], { cwd: wtNoise });
 
-    expect(repos.map((r) => r.relativePath)).toEqual(["XiangShan", "XiangShan/utility"]);
-    expect(repos[0]?.dirtyCount).toBe(1);
-    expect(repos[1]?.dirtyCount).toBe(0);
+    // 1. Explicit AI target resolves worktree + branch + baseBranch without scanning workspace
+    const explicit = await discoverWorkspaceGitRepos({
+      workspaceDirectory: parent,
+      targets: [
+        {
+          label: "XiangShan#7260",
+          directory: "XiangShan",
+          worktree: "worktrees/active-layer",
+          branch: "feat/layers",
+          baseBranch,
+          fromAi: true,
+        },
+      ],
+      scanWorkspace: false,
+    });
+
+    expect(explicit.repos).toHaveLength(1);
+    expect(explicit.repos[0]?.label).toBe("XiangShan#7260");
+    expect(explicit.repos[0]?.relativePath).toBe("worktrees/active-layer");
+    expect(explicit.repos[0]?.branch).toBe("feat/layers");
+    expect(explicit.repos[0]?.pickedHead).toBe("refs/heads/feat/layers");
+    expect(explicit.repos[0]?.pickedBase).toBe(`refs/heads/${baseBranch}`);
+    expect(explicit.repos[0]?.requestedRefLabel).toBe(`${baseBranch}..feat/layers`);
+    expect(explicit.repos[0]?.fromAi).toBe(true);
+    expect(explicit.repos[0]?.isWorktree).toBe(true);
+
+    // 2. Workspace scan finds top-level XiangShan and skips worktrees/old-run
+    const scanned = await discoverWorkspaceGitRepos({
+      workspaceDirectory: parent,
+      scanWorkspace: true,
+    });
+
+    expect(scanned.repos.map((r) => r.relativePath)).toEqual(["XiangShan"]);
   });
 });
 

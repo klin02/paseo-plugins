@@ -11,8 +11,10 @@ import {
   detectReviewUpdates,
   draftItemsOf,
   formatReviewFeedbackPrompt,
+  gitTargetsFromReview,
   isReviewQueueMessageFor,
   matchAnnotationsToHunks,
+  parseManualGitTargetInput,
   parseReviewAssistantMessage,
   parseReviewFeedbackMessage,
   sectionGuideItemsOf,
@@ -574,5 +576,65 @@ describe("queue coalescing and unanswered feedback reminders", () => {
     expect(busySendBehaviorOf({})).toBe("steer");
     expect(busySendBehaviorOf({ busySendBehavior: "queue" })).toBe("queue");
     expect(busySendBehaviorOf({ busySendBehavior: "interrupt" })).toBe("interrupt");
+  });
+
+  it("derives Local Git targets from review sections and parses manual worktree/ref inputs", () => {
+    const targets = gitTargetsFromReview({
+      ...baseReview,
+      sections: [
+        {
+          id: "u",
+          label: "Utility",
+          directory: "XiangShan/utility",
+          source: { kind: "range", from: "origin/master", to: "feat/vl" },
+          git: { worktree: "worktrees/wt-1/XiangShan/utility" },
+        },
+        {
+          id: "x",
+          label: "XiangShan",
+          directory: "XiangShan",
+          source: { kind: "working" },
+          git: { worktree: "/dev/shm/ship", branch: "feat/vl", baseBranch: "master" },
+        },
+      ],
+    });
+
+    expect(targets).toEqual([
+      {
+        label: "Utility",
+        directory: "XiangShan/utility",
+        worktree: "worktrees/wt-1/XiangShan/utility",
+        branch: "feat/vl",
+        baseBranch: "origin/master",
+        fromAi: true,
+      },
+      {
+        label: "XiangShan",
+        directory: "XiangShan",
+        worktree: "/dev/shm/ship",
+        branch: "feat/vl",
+        baseBranch: "master",
+        fromAi: true,
+      },
+    ]);
+
+    expect(parseManualGitTargetInput("worktrees/a/XiangShan")).toEqual({
+      directory: "worktrees/a/XiangShan",
+      worktree: "worktrees/a/XiangShan",
+    });
+    expect(
+      parseManualGitTargetInput("worktrees/a/XiangShan @ origin/master..feat/vl"),
+    ).toEqual({
+      directory: "worktrees/a/XiangShan",
+      worktree: "worktrees/a/XiangShan",
+      branch: "feat/vl",
+      baseBranch: "origin/master",
+    });
+    expect(parseManualGitTargetInput("XiangShan/utility @ feat/vl")).toEqual({
+      directory: "XiangShan/utility",
+      worktree: "XiangShan/utility",
+      branch: "feat/vl",
+    });
+    expect(parseManualGitTargetInput("   ")).toBeNull();
   });
 });

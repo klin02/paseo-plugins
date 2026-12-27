@@ -4,6 +4,7 @@ import type {
   AiReviewDocument,
   AnnotationCategory,
   DiffSource,
+  GitRepoTargetInput,
   LineComment,
   ReviewAnnotation,
   ReviewSection,
@@ -1234,4 +1235,81 @@ export function sectionSummaryCounts(
   }
 
   return { annotations, unresolved, drafts };
+}
+
+export function gitTargetFromSection(section: ReviewSection): GitRepoTargetInput {
+  const worktree = section.git?.worktree?.trim();
+  const branch =
+    section.git?.branch?.trim() ||
+    (section.source.kind === "range" && section.source.to !== undefined && section.source.to !== "WORKTREE"
+      ? section.source.to
+      : section.source.kind === "commit"
+        ? section.source.commit
+        : undefined);
+  const baseBranch =
+    section.git?.baseBranch?.trim() ||
+    (section.source.kind === "range"
+      ? section.source.from
+      : section.source.kind === "commit"
+        ? `${section.source.commit}^`
+        : undefined);
+
+  return {
+    label: section.label,
+    directory: section.directory,
+    ...(worktree !== undefined && worktree.length > 0 ? { worktree } : {}),
+    ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+    ...(baseBranch !== undefined && baseBranch.length > 0 ? { baseBranch } : {}),
+    fromAi: true,
+  };
+}
+
+export function gitTargetsFromReview(review: AiReviewDocument | undefined): GitRepoTargetInput[] {
+  if (review === undefined) {
+    return [];
+  }
+
+  return review.sections.map(gitTargetFromSection);
+}
+
+// Parses a manual path/worktree entry:
+// - "worktrees/my-wt/XiangShan"
+// - "/dev/shm/ship/XiangShan"
+// - "XiangShan/utility @ origin/master..feat/vl"
+// - "XiangShan/utility @ feat/vl"
+export function parseManualGitTargetInput(raw: string): GitRepoTargetInput | null {
+  const trimmed = raw.trim();
+
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  const atIndex = trimmed.indexOf(" @ ");
+  const pathPart = (atIndex === -1 ? trimmed : trimmed.slice(0, atIndex)).trim();
+  const refPart = atIndex === -1 ? "" : trimmed.slice(atIndex + 3).trim();
+
+  if (pathPart.length === 0) {
+    return null;
+  }
+
+  let baseBranch: string | undefined;
+  let branch: string | undefined;
+
+  if (refPart.length > 0) {
+    const dots = refPart.indexOf("..");
+
+    if (dots !== -1) {
+      baseBranch = refPart.slice(0, dots).trim() || undefined;
+      branch = refPart.slice(dots + 2).trim() || undefined;
+    } else {
+      branch = refPart;
+    }
+  }
+
+  return {
+    directory: pathPart,
+    worktree: pathPart,
+    ...(branch !== undefined ? { branch } : {}),
+    ...(baseBranch !== undefined ? { baseBranch } : {}),
+  };
 }

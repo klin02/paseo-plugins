@@ -1,9 +1,10 @@
-import { readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 
 import type {
+  GitRepoTargetInput,
   ReviewSection,
   SectionFileDiff,
   WorkspaceGitRepo,
@@ -401,7 +402,10 @@ export async function readAiReviewSectionDiff({
   section,
   hideWhitespace,
 }: RpcInput<typeof aiReviewSectionDiffRpc>): Promise<RpcOutput<typeof aiReviewSectionDiffRpc>> {
-  const resolvedDirectory = resolveSectionDirectory(workspaceDirectory, section.directory);
+  const resolvedDirectory = resolveSectionDirectory(
+    workspaceDirectory,
+    section.git?.worktree ?? section.directory,
+  );
   const filterSet =
     section.files !== undefined && section.files.length > 0
       ? new Set(section.files.map(normalizeRelPath))
@@ -503,30 +507,101 @@ const skippedRepoScanDirs = new Set([
   "target",
   "workloads",
   "__pycache__",
+  "worktrees",
+  "jobs",
+  "artifacts",
+  "bitstream",
+  "ready-to-run",
+  "reference",
+  "tmp",
+  "runtime",
 ]);
 
-async function hasGitMarker(dir: string): Promise<boolean> {
-  try {
-    await stat(join(dir, ".git"));
+const commitHashPattern = /^[0-9a-f]{7,64}$/u;
 
-    return true;
+async function gitMarkerKind(dir: string): Promise<"dir" | "file" | null> {
+  try {
+    const info = await lstat(join(dir, ".git"));
+
+    return info.isDirectory() ? "dir" : "file";
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function inspectGitRepo(
-  workspaceDirectory: string,
+async function resolveGitRefToPickable(
   repoDir: string,
+  refName: string | undefined,
+): Promise<string | undefined> {
+  const trimmed = refName?.trim();
+
+  if (trimmed === undefined || trimmed.length === 0) {
+    return undefined;
+  }
+
+  if (trimmed === "worktree" || trimmed === "WORKTREE") {
+    return "worktree";
+  }
+
+  if (trimmed === "default") {
+    return "default";
+  }
+
+  const symbolic = (
+    await git(repoDir, "rev-parse", ["--verify", "--symbolic-full-name", trimmed]).catch(() =>
+      Buffer.alloc(0),
+    )
+  )
+    .toString("utf8")
+    .split("\n")[0]
+    ?.trim();
+
+  if (symbolic !== undefined && symbolic.startsWith("refs/")) {
+    return symbolic;
+  }
+
+  const verifiedHash = (
+    await git(repoDir, "rev-parse", ["--verify", `${trimmed}^{commit}`]).catch(() => Buffer.alloc(0))
+  )
+    .toString("utf8")
+    .split("\n")[0]
+    ?.trim();
+
+  if (verifiedHash !== undefined && commitHashPattern.test(verifiedHash)) {
+    return verifiedHash;
+  }
+
+  return undefined;
+}
+
+function displayPathFromWorkspace(workspaceDirectory: string, repoDir: string): string {
+  const rel = relative(resolve(workspaceDirectory), resolve(repoDir)).replace(/\\/gu, "/");
+
+  if (rel === "") {
+    return ".";
+  }
+
+  if (!rel.startsWith("..") && !isAbsolute(rel)) {
+    return rel;
+  }
+
+  return resolve(repoDir);
+}
+
+async function inspectGitTarget(
+  workspaceDirectory: string,
+  target: GitRepoTargetInput,
 ): Promise<WorkspaceGitRepo | null> {
   try {
-    const info = await stat(repoDir);
+    const rawPath = target.worktree ?? target.directory;
+    const candidateDir = resolveSectionDirectory(workspaceDirectory, rawPath);
+    const info = await stat(candidateDir);
 
     if (!info.isDirectory()) {
       return null;
     }
 
-    const topOut = (await git(repoDir, "rev-parse", ["--show-toplevel"]))
+    const topOut = (await git(candidateDir, "rev-parse", ["--show-toplevel"]))
       .toString("utf8")
       .split("\n")[0]
       ?.trim();
@@ -535,23 +610,14 @@ async function inspectGitRepo(
       return null;
     }
 
-    const [realTop, realRepo] = await Promise.all([
-      realpath(resolve(topOut)),
-      realpath(resolve(repoDir)),
-    ]);
-
-    if (realTop !== realRepo) {
-      return null;
-    }
-
-    const [branchBuf, statusBuf, aheadBuf] = await Promise.all([
+    const repoDir = resolve(topOut);
+    const [marker, branchBuf, pickedHead, pickedBase] = await Promise.all([
+      gitMarkerKind(repoDir),
       git(repoDir, "rev-parse", ["--abbrev-ref", "HEAD"]).catch(() =>
         git(repoDir, "rev-parse", ["--short", "HEAD"]).catch(() => Buffer.from("HEAD")),
       ),
-      git(repoDir, "status", ["--porcelain", "--untracked-files=normal"]).catch(() =>
-        Buffer.from(""),
-      ),
-      git(repoDir, "rev-list", ["--count", "@{u}..HEAD"]).catch(() => Buffer.from("0")),
+      resolveGitRefToPickable(repoDir, target.branch),
+      resolveGitRefToPickable(repoDir, target.baseBranch),
     ]);
 
     const branchTrimmed = branchBuf.toString("utf8").split("\n")[0]?.trim() ?? "";
@@ -567,38 +633,45 @@ async function inspectGitRepo(
           )
         : branchTrimmed || "HEAD";
 
-    // `git(..., "status")` passes `-z`, so porcelain records are NUL-separated (renames use 2 fields).
-    const statusParts = statusBuf.toString("utf8").split("\0");
-    let dirtyCount = 0;
+    const relativePath = displayPathFromWorkspace(workspaceDirectory, repoDir);
+    const label =
+      target.label !== undefined && target.label.trim().length > 0
+        ? target.label.trim()
+        : relativePath;
 
-    for (let i = 0; i < statusParts.length; i += 1) {
-      const entry = statusParts[i];
+    const reqParts: string[] = [];
 
-      if (entry === undefined || entry.length < 3) {
-        continue;
-      }
-
-      dirtyCount += 1;
-
-      const x = entry[0];
-      const y = entry[1];
-
-      if (x === "R" || x === "C" || y === "R" || y === "C") {
-        i += 1;
-      }
+    if (target.baseBranch !== undefined && target.baseBranch.trim().length > 0) {
+      reqParts.push(target.baseBranch.trim());
     }
 
-    const parsedAhead = Number.parseInt(aheadBuf.toString("utf8").trim(), 10);
-    const aheadCount = Number.isFinite(parsedAhead) && parsedAhead > 0 ? parsedAhead : 0;
-    const normalizedRepoDir = resolve(repoDir);
-    const rel = relative(resolve(workspaceDirectory), normalizedRepoDir).replace(/\\/gu, "/");
+    if (target.branch !== undefined && target.branch.trim().length > 0) {
+      reqParts.push(target.branch.trim());
+    }
+
+    const requestedRefLabel =
+      reqParts.length === 2
+        ? `${reqParts[0]}..${reqParts[1]}`
+        : reqParts.length === 1
+          ? target.baseBranch !== undefined
+            ? `vs ${reqParts[0]}`
+            : reqParts[0]
+          : undefined;
+
+    const realDir = await realpath(repoDir).catch(() => repoDir);
+    const id = `${realDir}|${pickedBase ?? ""}|${pickedHead ?? ""}`;
 
     return {
-      relativePath: rel === "" ? "." : rel,
-      directory: normalizedRepoDir,
+      id,
+      label,
+      relativePath,
+      directory: repoDir,
       branch,
-      dirtyCount,
-      aheadCount,
+      ...(pickedHead !== undefined ? { pickedHead } : {}),
+      ...(pickedBase !== undefined ? { pickedBase } : {}),
+      ...(requestedRefLabel !== undefined ? { requestedRefLabel } : {}),
+      ...(target.fromAi === true ? { fromAi: true } : {}),
+      ...(marker === "file" ? { isWorktree: true } : {}),
     };
   } catch {
     return null;
@@ -607,87 +680,109 @@ async function inspectGitRepo(
 
 export async function discoverWorkspaceGitRepos({
   workspaceDirectory,
+  targets = [],
   extraDirectories = [],
+  scanWorkspace,
 }: RpcInput<typeof aiReviewGitReposRpc>): Promise<RpcOutput<typeof aiReviewGitReposRpc>> {
   const root = resolve(workspaceDirectory);
-  const candidateDirs = new Set<string>();
+  const explicitTargets: GitRepoTargetInput[] = [
+    ...targets,
+    ...extraDirectories.map((directory) => ({ directory })),
+  ];
 
-  if (await hasGitMarker(root)) {
-    candidateDirs.add(root);
-  }
+  // Inspect explicit targets (AI sections + user-pinned worktrees) first; each takes only a few
+  // milliseconds because we avoid running `git status --porcelain` across NFS trees.
+  const explicitInspected = await Promise.all(
+    explicitTargets.map((target) => inspectGitTarget(root, target)),
+  );
 
-  for (const extra of extraDirectories) {
-    const resolved = resolveSectionDirectory(root, extra);
-
-    if (await hasGitMarker(resolved)) {
-      candidateDirs.add(resolved);
-    }
-  }
-
-  async function scanChildren(dir: string, depth: number): Promise<void> {
-    if (depth > 2 || candidateDirs.size >= 24) {
-      return;
-    }
-
-    let entries;
-
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
-      if (candidateDirs.size >= 24) {
-        break;
-      }
-
-      if (
-        !entry.isDirectory() ||
-        entry.name.startsWith(".") ||
-        skippedRepoScanDirs.has(entry.name)
-      ) {
-        continue;
-      }
-
-      const child = join(dir, entry.name);
-
-      if (await hasGitMarker(child)) {
-        candidateDirs.add(child);
-      }
-
-      if (depth < 2) {
-        await scanChildren(child, depth + 1);
-      }
-    }
-  }
-
-  await scanChildren(root, 1);
-
-  const inspected = await Promise.all([...candidateDirs].map((dir) => inspectGitRepo(root, dir)));
-  const seen = new Set<string>();
   const repos: WorkspaceGitRepo[] = [];
+  const seenIds = new Set<string>();
+  const seenDirs = new Set<string>();
 
-  for (const repo of inspected) {
-    if (repo === null || seen.has(repo.directory)) {
+  for (const repo of explicitInspected) {
+    if (repo === null || seenIds.has(repo.id)) {
       continue;
     }
 
-    seen.add(repo.directory);
+    seenIds.add(repo.id);
+    seenDirs.add(await realpath(repo.directory).catch(() => repo.directory));
     repos.push(repo);
   }
 
-  repos.sort((a, b) => {
-    if (a.relativePath === ".") {
-      return -1;
+  // Only scan shallow top-level subdirectories when explicitly requested or when no explicit target
+  // resolved, and always skip worktree/job/artifact swamps.
+  const shouldScan = scanWorkspace ?? repos.length === 0;
+
+  if (shouldScan) {
+    const scanDirs: string[] = [];
+
+    if ((await gitMarkerKind(root)) !== null) {
+      scanDirs.push(root);
     }
 
-    if (b.relativePath === ".") {
-      return 1;
+    try {
+      const entries = await readdir(root, { withFileTypes: true });
+
+      for (const entry of entries) {
+        if (scanDirs.length >= 16) {
+          break;
+        }
+
+        if (
+          !entry.isDirectory() ||
+          entry.name.startsWith(".") ||
+          skippedRepoScanDirs.has(entry.name)
+        ) {
+          continue;
+        }
+
+        const child = join(root, entry.name);
+
+        if ((await gitMarkerKind(child)) !== null) {
+          scanDirs.push(child);
+        }
+      }
+    } catch {
+      // Ignore unreadable workspace directory.
     }
 
-    return a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0;
-  });
+    const scanned = await Promise.all(
+      scanDirs.map((directory) => inspectGitTarget(root, { directory })),
+    );
+
+    const extraScanned: WorkspaceGitRepo[] = [];
+
+    for (const repo of scanned) {
+      if (repo === null) {
+        continue;
+      }
+
+      const realDir = await realpath(repo.directory).catch(() => repo.directory);
+
+      if (seenDirs.has(realDir) || seenIds.has(repo.id)) {
+        continue;
+      }
+
+      seenDirs.add(realDir);
+      seenIds.add(repo.id);
+      extraScanned.push(repo);
+    }
+
+    extraScanned.sort((a, b) => {
+      if (a.relativePath === ".") {
+        return -1;
+      }
+
+      if (b.relativePath === ".") {
+        return 1;
+      }
+
+      return a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0;
+    });
+
+    repos.push(...extraScanned);
+  }
 
   return { repos };
 }

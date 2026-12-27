@@ -96,12 +96,28 @@ function normalizePath(path: string): string {
   return path.replaceAll("\\", "/").replace(/^\.\//u, "");
 }
 
+function normalizeGitTarget(git: NonNullable<ReviewSection["git"]>): ReviewSection["git"] {
+  const worktree = git.worktree?.trim();
+  const branch = git.branch?.trim();
+  const baseBranch = git.baseBranch?.trim();
+  const normalized = {
+    ...(worktree !== undefined && worktree.length > 0 ? { worktree } : {}),
+    ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+    ...(baseBranch !== undefined && baseBranch.length > 0 ? { baseBranch } : {}),
+  };
+
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
 function normalizeSection(section: ReviewSection): ReviewSection {
+  const normalizedGit = section.git !== undefined ? normalizeGitTarget(section.git) : undefined;
+
   return {
     id: section.id.trim(),
     label: section.label.trim(),
     directory: section.directory.trim() || ".",
     source: section.source,
+    ...(normalizedGit !== undefined ? { git: normalizedGit } : {}),
     ...(section.files !== undefined
       ? { files: section.files.map((item) => normalizePath(item.trim())).filter(Boolean) }
       : {}),

@@ -22,6 +22,7 @@ import {
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
+  type GitRepoTargetInput,
   type ThreadReply,
 } from "../../shared/ai-review";
 import {
@@ -43,6 +44,7 @@ import {
   draftItemsOf,
   formatLineRange,
   formatReviewFeedbackPrompt,
+  gitTargetsFromReview,
   isReviewQueueMessageFor,
   sectionSummaryCounts,
   shouldSendOnKey,
@@ -65,7 +67,10 @@ export interface AiReviewPanelProps {
   hideWhitespace: boolean;
   busySendBehavior: BusySendBehavior;
   delegationConfig: VerificationDelegationConfig;
-  onSwitchToLocalGit: (subdir?: string, reviewDirs?: readonly string[]) => void;
+  onSwitchToLocalGit: (context?: {
+    targets: GitRepoTargetInput[];
+    preferredIndex?: number | undefined;
+  }) => void;
   theme: PluginTheme;
 }
 
@@ -1625,10 +1630,17 @@ export function AiReviewPanel({
             accessibilityRole="button"
             style={styles.modeBtn}
             onPress={() => {
-              onSwitchToLocalGit(
-                activeSection?.directory ?? activeReview?.sections[0]?.directory,
-                activeReview?.sections.map((s) => s.directory),
-              );
+              const targets = gitTargetsFromReview(activeReview);
+              const preferredIndex =
+                activeReview !== undefined && activeSection !== undefined
+                  ? activeReview.sections.findIndex((s) => s.id === activeSection.id)
+                  : undefined;
+
+              onSwitchToLocalGit({
+                targets,
+                preferredIndex:
+                  preferredIndex !== undefined && preferredIndex >= 0 ? preferredIndex : undefined,
+              });
             }}
           >
             <Text style={styles.modeText}>本地 Git</Text>
