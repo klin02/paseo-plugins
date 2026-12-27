@@ -3,7 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactElement } from "react";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -36,7 +36,12 @@ import { rowKey, rowsOf, sides } from "../side-by-side";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
 import { useWindowFocus } from "../window-events";
-import { AnnotationCard, InlineLineCommentComposer, LineCommentCard } from "./annotation-card";
+import {
+  AnnotationCard,
+  InlineLineCommentComposer,
+  LineCommentCard,
+  ScrollContainerIdContext,
+} from "./annotation-card";
 import {
   categoryMeta,
   formatLineRange,
@@ -1103,6 +1108,7 @@ export function SectionDiffView({
   theme,
 }: SectionDiffViewProps): ReactElement {
   const fonts = useContext(FontSizesContext);
+  const mainScrollId = useId();
   const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [filesPaneOpen, setFilesPaneOpen] = useState(true);
@@ -1555,6 +1561,7 @@ export function SectionDiffView({
         },
         scrollContent: {
           padding: 12,
+          paddingBottom: 120,
         },
         summaryBox: {
           padding: 12,
@@ -1858,9 +1865,11 @@ export function SectionDiffView({
         ) : (
           <ScrollView
             ref={mainScrollRef}
+            nativeID={mainScrollId}
             style={{ flex: 1 }}
             contentContainerStyle={styles.scrollContent}
           >
+            <ScrollContainerIdContext value={mainScrollId}>
             {section.summary !== undefined && section.summary.trim().length > 0 ? (
               <View style={styles.summaryBox}>
                 <Markdown>{section.summary}</Markdown>
@@ -1922,6 +1931,7 @@ export function SectionDiffView({
                 />
               ))
             )}
+            </ScrollContainerIdContext>
           </ScrollView>
         )}
       </View>

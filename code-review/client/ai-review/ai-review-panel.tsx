@@ -505,6 +505,7 @@ export function AiReviewPanel({
   const [diffMode, setDiffMode] = useState<DiffMode>("auto");
   const [explanationPlacement, setExplanationPlacement] = useState<ExplanationPlacement>("beside");
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
+  const [globalDockOpen, setGlobalDockOpen] = useState(false);
   const [globalNote, setGlobalNote] = useState("");
   const [refreshToken, setRefreshToken] = useState(0);
   const [sending, setSending] = useState(false);
@@ -1010,8 +1011,11 @@ export function AiReviewPanel({
 
     const latest = (await flushPendingDrafts()) ?? activeReview;
     const readyDrafts = draftItemsOf(latest);
+    const ok = await sendItemsToAgent(latest, readyDrafts, globalNote);
 
-    await sendItemsToAgent(latest, readyDrafts, globalNote);
+    if (ok) {
+      setGlobalDockOpen(false);
+    }
   }, [activeReview, flushPendingDrafts, sendItemsToAgent, globalNote]);
 
   const sendSingleAnnotationImmediate = useCallback(
@@ -1354,12 +1358,46 @@ export function AiReviewPanel({
           color: theme.colors.foreground,
         },
         globalDock: {
-          gap: 8,
+          gap: 6,
           paddingHorizontal: 12,
-          paddingVertical: 10,
+          paddingVertical: 8,
           borderTopWidth: 1,
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface1,
+        },
+        globalDockCompact: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 5,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
+        globalToggleBtn: {
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingVertical: 3,
+        },
+        globalToggleText: {
+          flex: 1,
+          minWidth: 0,
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        globalToggleTextActive: {
+          color: theme.colors.foreground,
+          fontWeight: "600",
+        },
+        globalCollapseText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          paddingHorizontal: 6,
+          paddingVertical: 2,
         },
         globalDockRow: {
           flexDirection: "row",
@@ -1823,72 +1861,157 @@ export function AiReviewPanel({
             </View>
           )}
 
-          <View style={styles.globalDock}>
-            <View style={styles.globalMetaRow}>
-              <Text style={styles.globalLabel}>
-                全局意见（各卡片填好的意见保留在本地，点发送时统一保存并打包发回原对话）
-              </Text>
+          {globalDockOpen ? (
+            <View style={styles.globalDock}>
+              <View style={styles.globalMetaRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1, minWidth: 0 }}
+                  onPress={() => {
+                    setGlobalDockOpen(false);
+                  }}
+                >
+                  <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+                  <Text style={styles.globalLabel} numberOfLines={1}>
+                    全局意见（发送时连同各卡片已填局部意见一起发回原对话）
+                  </Text>
+                </Pressable>
+                {drafts.length > 0 ? (
+                  <View style={styles.draftBadge}>
+                    <Text style={styles.draftBadgeText}>
+                      已填 {String(drafts.length)} 条局部意见
+                    </Text>
+                  </View>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setGlobalDockOpen(false);
+                  }}
+                >
+                  <Text style={styles.globalCollapseText}>收起</Text>
+                </Pressable>
+              </View>
+              <View style={styles.globalDockRow}>
+                <View nativeID={globalInputId} style={styles.globalInputWrap}>
+                  <TextInput
+                    multiline
+                    autoFocus
+                    value={globalNote}
+                    onChangeText={setGlobalNote}
+                    style={styles.globalInput}
+                    placeholder={
+                      enterBehavior === "send"
+                        ? "输入全局意见，Enter 打包发回原对话，Shift+Enter 换行…"
+                        : "输入全局意见，Enter 换行，Ctrl/⌘+Enter 打包发回原对话…"
+                    }
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                  />
+                </View>
+                <View style={styles.globalActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
+                    style={[
+                      styles.toolBtn,
+                      (sending || (drafts.length === 0 && globalNote.trim().length === 0)) &&
+                        styles.disabled,
+                    ]}
+                    onPress={() => {
+                      void insertDraftsIntoComposer();
+                    }}
+                  >
+                    <Text style={styles.toolBtnText}>填入输入框</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
+                    style={[
+                      styles.sendBtn,
+                      (sending || (drafts.length === 0 && globalNote.trim().length === 0)) &&
+                        styles.disabled,
+                    ]}
+                    onPress={() => {
+                      void sendAllFeedback();
+                    }}
+                  >
+                    <Icon name="Send" size={12} color={theme.colors.surface0} />
+                    <Text style={styles.sendBtnText}>
+                      发回原对话
+                      {drafts.length + (globalNote.trim().length > 0 ? 1 : 0) > 0
+                        ? ` (${String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})`
+                        : ""}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.globalDockCompact}>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.globalToggleBtn}
+                onPress={() => {
+                  setGlobalDockOpen(true);
+                }}
+              >
+                <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+                <Icon
+                  name="MessageSquare"
+                  size={13}
+                  color={
+                    globalNote.trim().length > 0
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+                <Text
+                  style={[
+                    styles.globalToggleText,
+                    globalNote.trim().length > 0 && styles.globalToggleTextActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {globalNote.trim().length > 0
+                    ? `全局意见：${globalNote.trim().split("\n")[0] ?? ""}`
+                    : "写全局意见…"}
+                </Text>
+              </Pressable>
               {drafts.length > 0 ? (
                 <View style={styles.draftBadge}>
-                  <Text style={styles.draftBadgeText}>
-                    已填写 {String(drafts.length)} 条局部意见
-                  </Text>
+                  <Text style={styles.draftBadgeText}>已填 {String(drafts.length)} 条局部意见</Text>
+                </View>
+              ) : null}
+              {drafts.length > 0 || globalNote.trim().length > 0 ? (
+                <View style={styles.globalActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={sending}
+                    style={[styles.toolBtn, sending && styles.disabled]}
+                    onPress={() => {
+                      void insertDraftsIntoComposer();
+                    }}
+                  >
+                    <Text style={styles.toolBtnText}>填入输入框</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={sending}
+                    style={[styles.sendBtn, sending && styles.disabled]}
+                    onPress={() => {
+                      void sendAllFeedback();
+                    }}
+                  >
+                    <Icon name="Send" size={12} color={theme.colors.surface0} />
+                    <Text style={styles.sendBtnText}>
+                      发回原对话 (
+                      {String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})
+                    </Text>
+                  </Pressable>
                 </View>
               ) : null}
             </View>
-            <View style={styles.globalDockRow}>
-              <View nativeID={globalInputId} style={styles.globalInputWrap}>
-                <TextInput
-                  multiline
-                  value={globalNote}
-                  onChangeText={setGlobalNote}
-                  style={styles.globalInput}
-                  placeholder={
-                    enterBehavior === "send"
-                      ? "输入全局意见，Enter 打包发回原对话，Shift+Enter 换行（也可不填，直接点右侧发送已填局部意见）…"
-                      : "输入全局意见，Enter 换行，Ctrl/⌘+Enter 打包发回原对话…"
-                  }
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                />
-              </View>
-              <View style={styles.globalActions}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
-                  style={[
-                    styles.toolBtn,
-                    (sending || (drafts.length === 0 && globalNote.trim().length === 0)) &&
-                      styles.disabled,
-                  ]}
-                  onPress={() => {
-                    void insertDraftsIntoComposer();
-                  }}
-                >
-                  <Text style={styles.toolBtnText}>填入输入框</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
-                  style={[
-                    styles.sendBtn,
-                    (sending || (drafts.length === 0 && globalNote.trim().length === 0)) &&
-                      styles.disabled,
-                  ]}
-                  onPress={() => {
-                    void sendAllFeedback();
-                  }}
-                >
-                  <Icon name="Send" size={12} color={theme.colors.surface0} />
-                  <Text style={styles.sendBtnText}>
-                    发回原对话
-                    {drafts.length + (globalNote.trim().length > 0 ? 1 : 0) > 0
-                      ? ` (${String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})`
-                      : ""}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          </View>
+          )}
         </>
       )}
     </View>

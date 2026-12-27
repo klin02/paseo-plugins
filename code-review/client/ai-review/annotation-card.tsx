@@ -1,7 +1,16 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import type { ReactElement } from "react";
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Pressable, StyleSheet, Text, TextInput, View, processColor } from "react-native";
 
 import type { LineComment, ReviewAnnotation, ThreadReply } from "../../shared/ai-review";
@@ -9,6 +18,7 @@ import type { EnterBehavior } from "../../shared/settings";
 import { FontSizesContext } from "../fonts";
 import { useKeys } from "../keyboard";
 import { tintOf } from "../tints";
+import { scrollElementIntoContainer } from "../web";
 import {
   categoryMeta,
   formatLineRange,
@@ -17,6 +27,36 @@ import {
 } from "./review-helpers";
 
 export const EnterBehaviorContext = createContext<EnterBehavior>("send");
+export const ScrollContainerIdContext = createContext<string | null>(null);
+
+function useEnsureBoxInView(boxId: string): () => void {
+  const scrollContainerId = useContext(ScrollContainerIdContext);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    },
+    [],
+  );
+
+  return useCallback(() => {
+    if (scrollContainerId === null) {
+      return;
+    }
+
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+    }
+
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      scrollElementIntoContainer(scrollContainerId, boxId);
+    }, 16);
+  }, [scrollContainerId, boxId]);
+}
 
 export interface AnnotationCardProps {
   annotation: ReviewAnnotation;
@@ -144,6 +184,8 @@ export function AnnotationCard({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const replyInputId = useId();
+  const composerBoxId = useId();
+  const ensureComposerInView = useEnsureBoxInView(composerBoxId);
   const [focused, setFocused] = useState(false);
   const [showEarlierReplies, setShowEarlierReplies] = useState(false);
   const [collapsed, setCollapsed] = useState(
@@ -571,7 +613,7 @@ export function AnnotationCard({
             </View>
           ) : null}
 
-          <View style={styles.composer}>
+          <View nativeID={composerBoxId} style={styles.composer}>
             <View nativeID={replyInputId}>
               <TextInput
                 multiline
@@ -580,6 +622,12 @@ export function AnnotationCard({
                 onFocus={() => {
                   setFocused(true);
                   onSelect();
+                  ensureComposerInView();
+                }}
+                onContentSizeChange={() => {
+                  if (focused) {
+                    ensureComposerInView();
+                  }
                 }}
                 onBlur={() => {
                   setFocused(false);
@@ -651,7 +699,10 @@ export function LineCommentCard({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const editInputId = useId();
+  const editBoxId = useId();
+  const ensureEditInView = useEnsureBoxInView(editBoxId);
   const [editing, setEditing] = useState(false);
+  const [editFocused, setEditFocused] = useState(false);
   const [text, setText] = useState(comment.body);
 
   useKeys(editInputId, (event) => {
@@ -772,12 +823,25 @@ export function LineCommentCard({
       </View>
 
       {editing ? (
-        <View style={{ gap: 6 }}>
+        <View nativeID={editBoxId} style={{ gap: 6 }}>
           <View nativeID={editInputId}>
             <TextInput
               multiline
+              autoFocus
               value={text}
               onChangeText={setText}
+              onFocus={() => {
+                setEditFocused(true);
+                ensureEditInView();
+              }}
+              onContentSizeChange={() => {
+                if (editFocused) {
+                  ensureEditInView();
+                }
+              }}
+              onBlur={() => {
+                setEditFocused(false);
+              }}
               style={styles.input}
               placeholderTextColor={theme.colors.foregroundMuted}
             />
@@ -838,8 +902,15 @@ export function InlineLineCommentComposer({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const inlineInputId = useId();
+  const inlineBoxId = useId();
+  const ensureInlineInView = useEnsureBoxInView(inlineBoxId);
+  const [inlineFocused, setInlineFocused] = useState(false);
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    ensureInlineInView();
+  }, [ensureInlineInView]);
 
   useKeys(inlineInputId, (event) => {
     if (!shouldSendOnKey(event, enterBehavior)) {
@@ -918,7 +989,7 @@ export function InlineLineCommentComposer({
   );
 
   return (
-    <View style={styles.box}>
+    <View nativeID={inlineBoxId} style={styles.box}>
       <Text style={styles.label}>
         在 {path} ({formatLineRange(line, line, side)}) 添加行内意见
       </Text>
@@ -928,6 +999,18 @@ export function InlineLineCommentComposer({
           autoFocus
           value={body}
           onChangeText={setBody}
+          onFocus={() => {
+            setInlineFocused(true);
+            ensureInlineInView();
+          }}
+          onContentSizeChange={() => {
+            if (inlineFocused) {
+              ensureInlineInView();
+            }
+          }}
+          onBlur={() => {
+            setInlineFocused(false);
+          }}
           style={styles.input}
           placeholder={
             enterBehavior === "send"

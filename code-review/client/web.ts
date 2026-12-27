@@ -40,6 +40,7 @@ interface PageElement {
   };
   querySelectorAll: (selectors: string) => Iterable<PageElement>;
   scrollIntoView: (options: { block: "center" }) => void;
+  scrollTo?: (options: { top: number; behavior?: "smooth" | "auto" }) => void;
 }
 
 interface PageStyleElement {
@@ -190,6 +191,69 @@ export function scrollToTop(id: string): void {
 export function scrollIntoView(id: string): void {
   if (Platform.OS === "web") {
     document.querySelector(`#${CSS.escape(id)}`)?.scrollIntoView({ block: "center" });
+  }
+}
+
+// Scrolls `container` smoothly only when `target` is clipped or too close to the top/bottom edge,
+// leaving breathing room so a focused reply composer and its action buttons stay inside the page.
+export function scrollElementIntoContainer(
+  container: string,
+  target: string,
+  topMargin = 24,
+  bottomMargin = 56,
+): void {
+  if (Platform.OS !== "web") {
+    return;
+  }
+
+  const scroller = document.querySelector(`#${CSS.escape(container)}`);
+  const element = scroller === null ? null : document.querySelector(`#${CSS.escape(target)}`);
+
+  if (scroller === null || element === null) {
+    return;
+  }
+
+  const visibleHeight = scroller.clientHeight;
+
+  if (visibleHeight <= 0) {
+    return;
+  }
+
+  const containerRect = scroller.getBoundingClientRect();
+  const elemRect = element.getBoundingClientRect();
+  const effectiveBottomMargin = Math.min(
+    bottomMargin,
+    Math.max(12, Math.floor(visibleHeight * 0.16)),
+  );
+  const effectiveTopMargin = Math.min(topMargin, Math.max(8, Math.floor(visibleHeight * 0.1)));
+  const topLimit = containerRect.top + effectiveTopMargin;
+  const bottomLimit = containerRect.bottom - effectiveBottomMargin;
+
+  let delta = 0;
+
+  if (elemRect.bottom > bottomLimit) {
+    delta = elemRect.bottom - bottomLimit;
+
+    const nextTop = elemRect.top - delta;
+
+    if (nextTop < topLimit && elemRect.bottom - elemRect.top <= bottomLimit - topLimit) {
+      delta = elemRect.top - topLimit;
+    }
+  } else if (elemRect.top < topLimit) {
+    delta = elemRect.top - topLimit;
+  }
+
+  if (Math.abs(delta) < 2) {
+    return;
+  }
+
+  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const nextScrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + delta));
+
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top: nextScrollTop, behavior: "smooth" });
+  } else {
+    scroller.scrollTop = nextScrollTop;
   }
 }
 
