@@ -775,7 +775,6 @@ function FileCard({
           borderRadius: 8,
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface0,
-          overflow: "hidden",
         },
         header: {
           flexDirection: "row",
@@ -783,6 +782,10 @@ function FileCard({
           gap: 8,
           paddingHorizontal: 12,
           paddingVertical: 8,
+          borderTopLeftRadius: 7,
+          borderTopRightRadius: 7,
+          borderBottomLeftRadius: collapsed ? 7 : 0,
+          borderBottomRightRadius: collapsed ? 7 : 0,
           backgroundColor: theme.colors.surface1,
         },
         pathText: {
@@ -853,7 +856,7 @@ function FileCard({
           color: theme.colors.statusDanger,
         },
       }),
-    [theme, fonts],
+    [theme, fonts, collapsed],
   );
 
   return (

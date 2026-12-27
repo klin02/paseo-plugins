@@ -23,6 +23,7 @@ interface PageElement {
   readonly scrollHeight: number;
   readonly clientHeight: number;
   readonly style: {
+    bottom: string;
     cursor: string;
     outlineOffset: string;
     overflowAnchor: string;
@@ -31,6 +32,7 @@ interface PageElement {
     top: string;
     userSelect: string;
     width: string;
+    zIndex: string;
   };
   getBoundingClientRect: () => {
     readonly top: number;
@@ -288,6 +290,40 @@ export function useStuckAt(id: string, top: number | undefined): void {
       element.style.top = `${top}px`;
     }
   }, [id, top]);
+}
+
+// Has the element with the id stick `bottom` px above the bottom edge of its scroll container while
+// scrolling up through its parent card, keeping a focused in-card composer visible in its own place.
+export function useStuckAtBottom(id: string, bottom: number | undefined): void {
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") {
+      return () => {};
+    }
+
+    const element = document.querySelector(`#${CSS.escape(id)}`);
+
+    if (element === null) {
+      return () => {};
+    }
+
+    if (bottom === undefined) {
+      element.style.position = "";
+      element.style.bottom = "";
+      element.style.zIndex = "";
+
+      return () => {};
+    }
+
+    element.style.position = "sticky";
+    element.style.bottom = `${bottom}px`;
+    element.style.zIndex = "4";
+
+    return () => {
+      element.style.position = "";
+      element.style.bottom = "";
+      element.style.zIndex = "";
+    };
+  }, [id, bottom]);
 }
 
 // Has the focus ring of the element with the id inside it, where what's beside it, such as a bar
