@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useSettings } from "@getpaseo/plugin/client";
+import { usePaseo, useSettings } from "@getpaseo/plugin/client";
 import {
   Loading,
   SettingsCard,
@@ -11,6 +11,7 @@ import {
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text } from "react-native";
@@ -21,9 +22,10 @@ import {
   layoutSettings,
   lineLengthRange,
   tabSizeRange,
+  verificationDelegationOf,
   viewSettings,
 } from "../shared/settings";
-import type { LayoutValues } from "../shared/settings";
+import type { LayoutValues, ViewValues } from "../shared/settings";
 import { debounced } from "./debounce";
 import { sizeOptions } from "./fonts";
 import { keyList, keysText } from "./key-list";
@@ -128,6 +130,127 @@ function Keys({ theme }: KeysProps): ReactElement {
   );
 }
 
+function VerificationCustomInput({ settings }: { settings: Settings<ViewValues> }): ReactElement {
+  const initial = settings.values.verificationSubagentCustom ?? "";
+  const [typed, setTyped] = useState(initial);
+  const latest = useLatest(settings);
+  const save = useMemo(() => debounced(typingPause), []);
+
+  useEffect(() => save.flush, [save]);
+
+  return (
+    <SettingsInput
+      label="自定义子代理 AI"
+      hint="填写 Paseo Profile 名称或 provider/model（例如 dsh-worker 或 codex/gpt-5.4）；留空则沿用当前对话 AI"
+      placeholder="例如 dsh-worker 或 codex/gpt-5.4"
+      initialValue={typed}
+      onChangeText={(text) => {
+        setTyped(text);
+        save.set(() => {
+          const next = text.trim();
+          const current = latest.current.values.verificationSubagentCustom ?? "";
+
+          if (next !== current) {
+            void latest.current.change({ verificationSubagentCustom: next });
+          }
+        });
+      }}
+    />
+  );
+}
+
+function VerificationDelegationSection({
+  settings,
+}: {
+  settings: Settings<ViewValues>;
+}): ReactElement {
+  const paseo = usePaseo();
+  const delegation = verificationDelegationOf(settings.values);
+
+  const aiChoicesQuery = useQuery({
+    queryKey: ["ai-code-review", "settings-ai-choices"],
+    queryFn: async () => {
+      const [configRes, providersRes] = await Promise.all([
+        paseo.config.get().catch(() => null),
+        paseo.providers.snapshot().catch(() => null),
+      ]);
+
+      const profiles = (configRes?.config.agentProfiles ?? []).map((profile) => {
+        const modelSuffix =
+          profile.model !== undefined && profile.model.length > 0
+            ? `${profile.provider}/${profile.model}`
+            : profile.provider;
+
+        return {
+          value: `profile:${profile.name}`,
+          label: `Profile: ${profile.name} (${modelSuffix})`,
+        };
+      });
+
+      const providers = (providersRes?.entries ?? [])
+        .filter((entry) => entry.enabled !== false && entry.status === "ready")
+        .map((entry) => ({
+          value: `provider:${entry.provider}`,
+          label: `Provider: ${entry.provider}`,
+        }));
+
+      return [...profiles, ...providers];
+    },
+    staleTime: 30_000,
+  });
+
+  const options = useMemo(() => {
+    const base: { value: string; label: string }[] = [
+      { value: "same", label: "与当前对话相同（默认）" },
+      ...(aiChoicesQuery.data ?? []),
+      { value: "custom", label: "自定义 provider/model 或 Profile 名…" },
+    ];
+
+    if (!base.some((item) => item.value === delegation.target)) {
+      const fallbackLabel = delegation.target.startsWith("profile:")
+        ? `Profile: ${delegation.target.slice("profile:".length)}`
+        : delegation.target.startsWith("provider:")
+          ? `Provider: ${delegation.target.slice("provider:".length)}`
+          : delegation.target;
+
+      base.splice(1, 0, { value: delegation.target, label: fallbackLabel });
+    }
+
+    return base;
+  }, [aiChoicesQuery.data, delegation.target]);
+
+  return (
+    <SettingsSection title="Build & test subagent">
+      <SettingsCard>
+        <SettingsSwitch
+          label="耗时构建 / 测试默认交给子代理"
+          hint="提示主对话将超过约 1 分钟的编译、构建、lint、RTL 生成与测试派给子代理后台执行，避免阻塞 Code Review 交互"
+          value={delegation.enabled}
+          onValueChange={(delegateVerificationTasks) => {
+            void settings.change({ delegateVerificationTasks });
+          }}
+        />
+        {delegation.enabled ? (
+          <>
+            <SettingsSelect
+              label="构建 / 测试子代理 AI"
+              hint="默认使用与当前对话相同的 AI；也可指定任意已配置的 Paseo Profile、Provider 或自定义 provider/model"
+              value={delegation.target}
+              options={options}
+              onValueChange={(verificationSubagent) => {
+                void settings.change({ verificationSubagent });
+              }}
+            />
+            {delegation.target === "custom" ? (
+              <VerificationCustomInput settings={settings} />
+            ) : null}
+          </>
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 // Better Diff's page in Paseo's settings, which lists the panel's keys after the settings, the last
 // of which shows them in the panel or not.
 export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
@@ -156,6 +279,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
           />
         </SettingsCard>
       </SettingsSection>
+      <VerificationDelegationSection settings={settings} />
       <SettingsSection title="Layout">
         <SettingsCard>
           <SettingsSelect

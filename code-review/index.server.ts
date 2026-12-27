@@ -97,7 +97,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   const bases = basesKept();
   const { first, after } = turns();
 
-  server.registerSettings(viewSettings);
+  const settings = server.registerSettings(viewSettings);
   server.handle(changesRpc, listChanges);
   server.handle(watchRpc, watchChanges);
   server.handle(versionRpc, readVersion);
@@ -153,7 +153,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(aiReviewReplyRpc, handleAiReviewReply);
   server.handle(aiReviewMarkSentRpc, handleAiReviewMarkSent);
   server.handle(aiReviewDeleteRpc, handleAiReviewDelete);
-  registerAiReviewAgentTools(server);
+  registerAiReviewAgentTools(server, settings);
   server.handle(keepWorktreeRpc, keepWorktree);
   server.handle(keepReviewedRpc, keepReviewed);
   server.handle(reviewedRpc, readReviewed);

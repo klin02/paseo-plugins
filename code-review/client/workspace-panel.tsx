@@ -7,7 +7,12 @@ import { useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View, processColor } from "react-native";
 
 import { aiReviewGitReposRpc } from "../shared/ai-review";
-import { enterBehaviorOf, layoutSettings, viewSettings } from "../shared/settings";
+import {
+  enterBehaviorOf,
+  layoutSettings,
+  verificationDelegationOf,
+  viewSettings,
+} from "../shared/settings";
 import type { LayoutValues, ViewValues } from "../shared/settings";
 import { AiReviewPanel } from "./ai-review/ai-review-panel";
 import { EnterBehaviorContext } from "./ai-review/annotation-card";
@@ -199,6 +204,7 @@ export function ChangesPanel({ workspaceId, tab, theme }: PluginWorkspacePanelPr
                   workspaceId={workspaceId}
                   workspaceDirectory={directory}
                   hideWhitespace={view.hideWhitespace}
+                  delegationConfig={verificationDelegationOf(view)}
                   onSwitchToLocalGit={(subdir, dirs) => {
                     setGitSubdir(subdir);
                     setReviewDirs(dirs ?? []);

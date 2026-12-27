@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import type { AiReviewDocument, ReviewAnnotation } from "../../shared/ai-review";
 import {
+  buildVerificationDelegationPrompt,
+  buildVerificationFeedbackHint,
+  verificationDelegationOf,
+} from "../../shared/settings";
+import {
   detectReviewUpdates,
   draftItemsOf,
   formatReviewFeedbackPrompt,
+  isReviewQueueMessageFor,
   matchAnnotationsToHunks,
   parseReviewAssistantMessage,
   parseReviewFeedbackMessage,
@@ -12,6 +18,7 @@ import {
   shouldSendOnKey,
   splitThreadReplies,
   summarizeReviewToolCall,
+  unansweredSentFeedbackOf,
 } from "./review-helpers";
 
 function sampleAnnotation(overrides: Partial<ReviewAnnotation>): ReviewAnnotation {
@@ -349,5 +356,218 @@ describe("timeline folding parsers", () => {
     expect(boldPrefix?.phase).toBe("streaming");
 
     expect(parseReviewAssistantMessage("好的，我来帮你修这个编译报错。", "complete")).toBeNull();
+  });
+});
+
+describe("queue coalescing and unanswered feedback reminders", () => {
+  const baseReview: AiReviewDocument = {
+    id: "rev-merge",
+    workspaceId: "wks-1",
+    sourceAgentId: "agent-1",
+    sourceAgentTitle: "Main",
+    title: "三仓改造",
+    summary: "总览",
+    sections: [
+      { id: "sec-a", label: "XiangShan", directory: "XiangShan", source: { kind: "working" } },
+      { id: "sec-b", label: "difftest", directory: "difftest", source: { kind: "working" } },
+    ],
+    annotations: [
+      sampleAnnotation({
+        id: "ann-1",
+        sectionId: "sec-a",
+        path: "src/a.scala",
+        title: "第一处",
+        replies: [
+          {
+            id: "r1",
+            author: "user",
+            body: "这里能改成懒加载吗？",
+            createdAt: 100,
+            status: "sent",
+          },
+        ],
+      }),
+      sampleAnnotation({
+        id: "ann-2",
+        sectionId: "sec-a",
+        path: "src/b.scala",
+        title: "第二处",
+        replies: [
+          {
+            id: "r2",
+            author: "user",
+            body: "补一下空指针判断。",
+            createdAt: 200,
+            status: "sent",
+          },
+        ],
+      }),
+      sampleAnnotation({
+        id: "ann-answered",
+        sectionId: "sec-a",
+        path: "src/c.scala",
+        title: "已回复",
+        replies: [
+          { id: "r3", author: "user", body: "旧问题", createdAt: 50, status: "sent" },
+          { id: "r4", author: "agent", body: "已处理", createdAt: 60, status: "sent" },
+        ],
+      }),
+      sampleAnnotation({
+        id: "ann-resolved",
+        sectionId: "sec-a",
+        path: "src/d.scala",
+        title: "已解决",
+        resolved: true,
+        replies: [{ id: "r5", author: "user", body: "不用管了", createdAt: 70, status: "sent" }],
+      }),
+      sampleAnnotation({
+        id: "ann-3",
+        sectionId: "sec-b",
+        path: "csrc/x.cpp",
+        title: "第三处",
+        replies: [],
+      }),
+    ],
+    lineComments: [],
+    generalReplies: [
+      { id: "g1", author: "user", body: "旧全局问题", createdAt: 10, status: "sent" },
+      { id: "g2", author: "agent", body: "已答复", createdAt: 20, status: "sent" },
+      { id: "g3", author: "user", body: "还有一个未答复的全局建议", createdAt: 150, status: "sent" },
+    ],
+    createdAt: 1,
+    updatedAt: 200,
+  };
+
+  it("matches queued messages belonging to the same reviewId only", () => {
+    const msg = formatReviewFeedbackPrompt(baseReview, [], "测试", {
+      includeUnansweredReminder: false,
+    });
+
+    expect(isReviewQueueMessageFor(msg, "rev-merge")).toBe(true);
+    expect(isReviewQueueMessageFor(msg, "rev-other")).toBe(false);
+    expect(isReviewQueueMessageFor("普通消息 reviewId: `rev-merge`", "rev-merge")).toBe(false);
+  });
+
+  it("merges withdrawn queued messages with new feedback into one renumbered message", () => {
+    const first = formatReviewFeedbackPrompt(
+      baseReview,
+      [
+        {
+          kind: "annotation-reply",
+          id: "r1",
+          sectionId: "sec-a",
+          sectionLabel: "XiangShan",
+          sectionDirectory: "XiangShan",
+          path: "src/a.scala",
+          side: "new",
+          startLine: 10,
+          endLine: 15,
+          annotationId: "ann-1",
+          annotationTitle: "第一处",
+          body: "这里能改成懒加载吗？",
+          createdAt: 100,
+        },
+      ],
+      undefined,
+      { includeUnansweredReminder: false },
+    );
+
+    const merged = formatReviewFeedbackPrompt(
+      baseReview,
+      [
+        {
+          kind: "annotation-reply",
+          id: "r2",
+          sectionId: "sec-a",
+          sectionLabel: "XiangShan",
+          sectionDirectory: "XiangShan",
+          path: "src/b.scala",
+          side: "new",
+          startLine: 20,
+          endLine: 25,
+          annotationId: "ann-2",
+          annotationTitle: "第二处",
+          body: "补一下空指针判断。",
+          createdAt: 200,
+        },
+        {
+          kind: "annotation-reply",
+          id: "r6",
+          sectionId: "sec-b",
+          sectionLabel: "difftest",
+          sectionDirectory: "difftest",
+          path: "csrc/x.cpp",
+          side: "new",
+          startLine: 30,
+          endLine: 35,
+          annotationId: "ann-3",
+          annotationTitle: "第三处",
+          body: "顺便检查下内存释放。",
+          createdAt: 300,
+        },
+      ],
+      undefined,
+      {
+        mergedQueuedTexts: [first],
+        includeUnansweredReminder: true,
+        delegationHint: buildVerificationFeedbackHint(verificationDelegationOf({})) ?? undefined,
+      },
+    );
+
+    expect(merged).toContain("3 条局部意见");
+    expect(merged).toContain("1. **`src/a.scala` (L10–L15)**");
+    expect(merged).toContain("2. **`src/b.scala` (L20–L25)**");
+    expect(merged).toContain("### difftest (`difftest`)\n1. **`csrc/x.cpp` (L30–L35)**");
+    // ann-1 and ann-2 are already merged in main body so they should NOT be duplicated in reminder,
+    // while the unanswered global reply g3 SHOULD be reminded!
+    expect(merged).toContain("此前已发送、尚未收到回复的意见");
+    expect(merged).toContain("还有一个未答复的全局建议");
+    expect(merged).not.toContain("- **[XiangShan] `src/a.scala`");
+    expect(merged).not.toContain("已回复");
+    expect(merged).not.toContain("不用管了");
+    expect(merged).toContain("默认派给子代理（配置：与当前对话相同的 AI）");
+
+    // Timeline parser still folds the merged message cleanly.
+    const parsed = parseReviewFeedbackMessage(merged);
+
+    expect(parsed?.title).toBe("三仓改造");
+    expect(parsed?.summary).toBe("3 条意见");
+  });
+
+  it("finds unanswered sent feedback excluding resolved, answered, and already covered items", () => {
+    const summary = unansweredSentFeedbackOf(baseReview, new Set(["ann-2"]), new Set());
+
+    expect(summary.annotations.map((a) => a.annotationId)).toEqual(["ann-1"]);
+    expect(summary.globalBodies).toEqual(["还有一个未答复的全局建议"]);
+  });
+
+  it("builds verification subagent delegation prompts for same, profile, provider, custom, and disabled", () => {
+    const def = verificationDelegationOf({});
+
+    expect(def).toEqual({ enabled: true, target: "same", custom: "" });
+    expect(buildVerificationDelegationPrompt(def)).toContain("same AI/model as this main conversation");
+    expect(buildVerificationFeedbackHint(def)).toContain("与当前对话相同的 AI");
+
+    const prof = verificationDelegationOf({ verificationSubagent: "profile:dsh-worker" });
+
+    expect(buildVerificationDelegationPrompt(prof)).toContain("Paseo profile `dsh-worker`");
+    expect(buildVerificationFeedbackHint(prof)).toContain("Profile「dsh-worker」");
+
+    const prov = verificationDelegationOf({ verificationSubagent: "provider:codex" });
+
+    expect(buildVerificationDelegationPrompt(prov)).toContain("`codex`");
+
+    const custom = verificationDelegationOf({
+      verificationSubagent: "custom",
+      verificationSubagentCustom: "codex/gpt-6.3-astra",
+    });
+
+    expect(buildVerificationDelegationPrompt(custom)).toContain("`codex/gpt-6.3-astra`");
+    expect(buildVerificationFeedbackHint(custom)).toContain("codex/gpt-6.3-astra");
+
+    const off = verificationDelegationOf({ delegateVerificationTasks: false });
+
+    expect(buildVerificationDelegationPrompt(off)).toBeNull();
+    expect(buildVerificationFeedbackHint(off)).toBeNull();
   });
 });

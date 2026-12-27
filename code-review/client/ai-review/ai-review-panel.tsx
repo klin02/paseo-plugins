@@ -24,6 +24,10 @@ import {
   type AiReviewReplyAction,
   type ThreadReply,
 } from "../../shared/ai-review";
+import {
+  buildVerificationFeedbackHint,
+  type VerificationDelegationConfig,
+} from "../../shared/settings";
 import { monospace } from "../diff-styles";
 import { FontSizesContext } from "../fonts";
 import { useKeys } from "../keyboard";
@@ -38,11 +42,13 @@ import {
   draftItemsOf,
   formatLineRange,
   formatReviewFeedbackPrompt,
+  isReviewQueueMessageFor,
   sectionSummaryCounts,
   shouldSendOnKey,
   sortedWalkthroughAnnotations,
   sourceBadgeLabel,
   splitThreadReplies,
+  unansweredSentFeedbackOf,
   type DraftItem,
 } from "./review-helpers";
 import {
@@ -56,6 +62,7 @@ export interface AiReviewPanelProps {
   workspaceId: string;
   workspaceDirectory: string;
   hideWhitespace: boolean;
+  delegationConfig: VerificationDelegationConfig;
   onSwitchToLocalGit: (subdir?: string, reviewDirs?: readonly string[]) => void;
   theme: PluginTheme;
 }
@@ -497,6 +504,7 @@ export function AiReviewPanel({
   workspaceId,
   workspaceDirectory,
   hideWhitespace,
+  delegationConfig,
   onSwitchToLocalGit,
   theme,
 }: AiReviewPanelProps): ReactElement {
@@ -998,12 +1006,50 @@ export function AiReviewPanel({
           return false;
         }
 
-        const prompt = formatReviewFeedbackPrompt(review, items, trimmedGeneral);
-        const snapshot = await paseo.agents.ref(targetId).refresh().catch(() => null);
+        const agentHandle = paseo.agents.ref(targetId);
+        const snapshot = await agentHandle.refresh().catch(() => null);
         const status = snapshot?.agent?.status;
         const delivery = status === "running" ? "queue" : "steer";
 
-        await paseo.agents.ref(targetId).send(prompt, { activeTurnBehavior: delivery });
+        // When the target agent is busy, coalesce any still-queued Code Review messages for this
+        // review into one combined message so the AI processes and replies to them all together.
+        const withdrawnTexts: string[] = [];
+
+        if (
+          delivery === "queue" &&
+          agentHandle.queue !== undefined &&
+          typeof agentHandle.queue.list === "function"
+        ) {
+          const queueState = await agentHandle.queue.list().catch(() => null);
+          const matching = (queueState?.items ?? []).filter((queued) =>
+            isReviewQueueMessageFor(queued.text, review.id),
+          );
+
+          for (const queued of matching) {
+            const res = await agentHandle.queue.withdraw(queued.id).catch(() => null);
+
+            if (res?.withdrawn === true) {
+              withdrawnTexts.push(res.item.text);
+            }
+          }
+        }
+
+        const delegationHint = buildVerificationFeedbackHint(delegationConfig) ?? undefined;
+        const prompt = formatReviewFeedbackPrompt(review, items, trimmedGeneral, {
+          mergedQueuedTexts: withdrawnTexts,
+          includeUnansweredReminder: true,
+          delegationHint,
+        });
+
+        try {
+          await agentHandle.send(prompt, { activeTurnBehavior: delivery });
+        } catch (sendError) {
+          for (const prevText of withdrawnTexts) {
+            await agentHandle.send(prevText, { activeTurnBehavior: "queue" }).catch(() => {});
+          }
+
+          throw sendError;
+        }
 
         const replyIds = items
           .filter((item) => item.kind === "annotation-reply")
@@ -1031,11 +1077,24 @@ export function AiReviewPanel({
             ? review.sourceAgentTitle
             : "原工作对话";
         const totalCount = items.length + (hasGeneral ? 1 : 0);
+        const coveredAnns = new Set(
+          items
+            .map((item) => item.annotationId)
+            .filter((id): id is string => id !== undefined && id.length > 0),
+        );
+        const unansweredPrior = unansweredSentFeedbackOf(
+          review,
+          coveredAnns,
+          hasGeneral ? new Set([trimmedGeneral]) : new Set(),
+        );
+        const priorCount = unansweredPrior.annotations.length + unansweredPrior.globalBodies.length;
 
         toast.show(
-          delivery === "queue"
-            ? `已加入队列，等待当前回合结束后发送给「${targetLabel}」。`
-            : `已发送 ${String(totalCount)} 条意见回「${targetLabel}」。`,
+          withdrawnTexts.length > 0
+            ? `已与队列中待处理的 Code Review 意见合并，将在当前回合结束后一并发送给「${targetLabel}」。`
+            : delivery === "queue"
+              ? `已加入队列，等待当前回合结束后发送给「${targetLabel}」${priorCount > 0 ? "（并附带提醒一并回复此前未答复意见）" : ""}。`
+              : `已发送 ${String(totalCount)} 条意见回「${targetLabel}」${priorCount > 0 ? `（并提醒一并回复此前 ${String(priorCount)} 条未答复意见）` : ""}。`,
           { variant: "success" },
         );
 
@@ -1048,7 +1107,7 @@ export function AiReviewPanel({
         setSending(false);
       }
     },
-    [resolveTargetAgentId, paseo, markSent, workspaceId, applyStoreUpdate, toast],
+    [resolveTargetAgentId, paseo, delegationConfig, markSent, workspaceId, applyStoreUpdate, toast],
   );
 
   const sendAllFeedback = useCallback(async () => {

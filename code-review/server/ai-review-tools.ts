@@ -2,6 +2,7 @@ import {
   defineAgentTool,
   type AgentToolDefinition,
   type PluginServerContext,
+  type PluginSettings,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
@@ -10,6 +11,12 @@ import {
   diffSourceSchema,
   reviewSectionSchema,
 } from "../shared/ai-review";
+import {
+  buildVerificationDelegationPrompt,
+  verificationDelegationOf,
+  type VerificationDelegationConfig,
+  type viewSettings,
+} from "../shared/settings";
 import { clearAiReview, publishAiReview, updateAiReview } from "./ai-review-store";
 
 const annotationInputSchema = z.object({
@@ -187,16 +194,27 @@ const clearTool = defineAgentTool({
 
 const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clearTool];
 
-const reviewInstruction =
+const baseReviewInstruction =
   "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
   "When the user asks you to explain, present, or review code modifications (especially across multiple subdirectories), " +
   "call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
   "(2) one `section` per modified subdirectory (explicitly setting `directory` and `source`: `working`, `staged`, `unstaged`, `commit`, `range`, or `patch`); " +
   "and (3) concise line-anchored `annotations` explaining the why/how. " +
-  "When the user sends feedback from the Code Review panel, address their request and call `code_review_update` (using `aiReplies`, `globalReply`, and/or updated `summary`/annotations). " +
+  "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `globalReply`, and/or updated `summary`/annotations). " +
   "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";
 
-export function registerAiReviewAgentTools(server: PluginServerContext): void {
+export function buildReviewSystemInstruction(delegation: VerificationDelegationConfig): string {
+  const delegationLine = buildVerificationDelegationPrompt(delegation);
+
+  return delegationLine === null
+    ? baseReviewInstruction
+    : `${baseReviewInstruction}\n\n${delegationLine}`;
+}
+
+export function registerAiReviewAgentTools(
+  server: PluginServerContext,
+  settings?: PluginSettings<typeof viewSettings.schema>,
+): void {
   server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose !== "interactive" || request.workspaceId === null) {
       return;
@@ -211,11 +229,23 @@ export function registerAiReviewAgentTools(server: PluginServerContext): void {
       return;
     }
 
+    let delegation = verificationDelegationOf({});
+
+    if (settings !== undefined) {
+      const readState = await settings.read().catch(() => null);
+
+      if (readState?.status === "ready") {
+        delegation = verificationDelegationOf(readState.values);
+      }
+    }
+
+    const instruction = buildReviewSystemInstruction(delegation);
+
     return {
       ...request,
       ...(enabledTools.length > 0 ? { tools: [...request.tools, ...enabledTools] } : {}),
       ...(request.capabilities.appendSystemPrompt && enabledTools.length > 0
-        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), reviewInstruction] }
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), instruction] }
         : {}),
     };
   });

@@ -18,6 +18,8 @@ import {
   publishAiReview,
   updateAiReview,
 } from "./ai-review-store";
+import { buildReviewSystemInstruction } from "./ai-review-tools";
+import { verificationDelegationOf } from "../shared/settings";
 
 function initRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -279,5 +281,27 @@ describe("ai-review-store lifecycle", () => {
     expect(updated.annotations[0]?.replies[1]?.author).toBe("agent");
     expect(updated.generalReplies).toHaveLength(2);
     expect(updated.generalReplies[1]?.author).toBe("agent");
+  });
+});
+
+describe("buildReviewSystemInstruction", () => {
+  it("appends configurable build/test subagent guidance when enabled and omits it when disabled", () => {
+    const withSame = buildReviewSystemInstruction(verificationDelegationOf({}));
+
+    expect(withSame).toContain("code_review_publish");
+    expect(withSame).toContain("same AI/model as this main conversation");
+
+    const withProfile = buildReviewSystemInstruction(
+      verificationDelegationOf({ verificationSubagent: "profile:dsh-worker" }),
+    );
+
+    expect(withProfile).toContain("Paseo profile `dsh-worker`");
+
+    const disabled = buildReviewSystemInstruction(
+      verificationDelegationOf({ delegateVerificationTasks: false }),
+    );
+
+    expect(disabled).toContain("code_review_publish");
+    expect(disabled).not.toContain("Configured subagent AI for build/test tasks");
   });
 });

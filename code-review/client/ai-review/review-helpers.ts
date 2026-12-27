@@ -350,31 +350,291 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
   return items.toSorted((a, b) => a.createdAt - b.createdAt);
 }
 
+export interface FormatFeedbackOptions {
+  /** Prior queued Code Review messages withdrawn from Paseo's queue to merge into one turn. */
+  mergedQueuedTexts?: readonly string[] | undefined;
+  /** Whether to remind the AI about earlier delivered-but-unanswered sent feedback (default: true). */
+  includeUnansweredReminder?: boolean | undefined;
+  /** Optional 1-line delegation hint for long build/test verification tasks. */
+  delegationHint?: string | undefined;
+}
+
+export interface UnansweredFeedbackSummary {
+  annotations: {
+    sectionLabel: string;
+    path: string;
+    loc: string;
+    annotationId: string;
+    title?: string | undefined;
+    excerpt: string;
+  }[];
+  globalBodies: string[];
+}
+
+export function isReviewQueueMessageFor(text: string, reviewId: string): boolean {
+  const trimmed = text.trim();
+
+  return trimmed.startsWith("[Code Review] ") && trimmed.includes(`reviewId: \`${reviewId}\``);
+}
+
+interface ExtractedQueuedBody {
+  globalNotes: string[];
+  sections: { heading: string; entries: string[] }[];
+  rawExtras: string[];
+}
+
+const footerLinePrefixes = [
+  "请在修改代码或答复后，",
+  "如本次修改涉及耗时较长的编译、构建、lint 或测试验证，",
+] as const;
+
+const unansweredHeadingPrefix = "此前已发送、尚未收到回复的意见";
+
+function extractQueuedFeedbackBody(text: string): ExtractedQueuedBody {
+  const normalized = text.replaceAll("\r\n", "\n").trim();
+  const rawLines = normalized.split("\n");
+  const startIndex = rawLines[0]?.trim().startsWith("[Code Review] ") ? 1 : 0;
+  let endIndex = rawLines.length;
+
+  for (let i = startIndex; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i]?.trim() ?? "";
+
+    if (footerLinePrefixes.some((prefix) => trimmed.startsWith(prefix))) {
+      endIndex = i;
+      break;
+    }
+  }
+
+  const bodyLines = rawLines.slice(startIndex, endIndex);
+  const globalNotes: string[] = [];
+  const sections: { heading: string; entries: string[] }[] = [];
+  const rawExtras: string[] = [];
+
+  let currentHeading: string | null = null;
+  let currentLines: string[] = [];
+
+  const flushSection = () => {
+    const joined = currentLines.join("\n").trim();
+
+    if (joined.length === 0) {
+      currentLines = [];
+
+      return;
+    }
+
+    if (currentHeading === null) {
+      rawExtras.push(joined);
+    } else if (currentHeading === "全局意见") {
+      for (const part of joined.split(/\n---\n/u)) {
+        const cleaned = part.trim();
+
+        if (cleaned.length > 0) {
+          globalNotes.push(cleaned);
+        }
+      }
+    } else if (!currentHeading.startsWith(unansweredHeadingPrefix)) {
+      const entries: string[] = [];
+      let activeEntry: string[] = [];
+
+      for (const line of currentLines) {
+        const numbered = /^\d+\.\s+(?<rest>.*)$/u.exec(line);
+
+        if (numbered?.groups !== undefined) {
+          if (activeEntry.length > 0) {
+            entries.push(activeEntry.join("\n").trimEnd());
+          }
+
+          activeEntry = [numbered.groups["rest"] ?? ""];
+        } else if (activeEntry.length > 0) {
+          activeEntry.push(line);
+        } else if (line.trim().length > 0) {
+          activeEntry = [line];
+        }
+      }
+
+      if (activeEntry.length > 0) {
+        entries.push(activeEntry.join("\n").trimEnd());
+      }
+
+      if (entries.length > 0) {
+        sections.push({ heading: currentHeading, entries });
+      }
+    }
+
+    currentLines = [];
+  };
+
+  for (const line of bodyLines) {
+    const headingMatch = /^###\s+(?<title>.+)$/u.exec(line.trim());
+
+    if (headingMatch?.groups !== undefined) {
+      flushSection();
+      currentHeading = headingMatch.groups["title"]?.trim() ?? null;
+      continue;
+    }
+
+    currentLines.push(line);
+  }
+
+  flushSection();
+
+  return { globalNotes, sections, rawExtras };
+}
+
+export function unansweredSentFeedbackOf(
+  review: AiReviewDocument,
+  excludeAnnotationIds: ReadonlySet<string> = new Set(),
+  excludeGlobalBodies: ReadonlySet<string> = new Set(),
+  maxItems = 12,
+): UnansweredFeedbackSummary {
+  const sectionById = new Map(review.sections.map((s) => [s.id, s] as const));
+  const pendingAnns: {
+    latestAt: number;
+    sectionLabel: string;
+    path: string;
+    loc: string;
+    annotationId: string;
+    title?: string | undefined;
+    excerpt: string;
+  }[] = [];
+
+  for (const ann of review.annotations) {
+    if (ann.resolved || excludeAnnotationIds.has(ann.id)) {
+      continue;
+    }
+
+    const relevant = ann.replies.filter((rep) => rep.author === "agent" || rep.status === "sent");
+    let lastAgentIdx = -1;
+
+    for (let i = relevant.length - 1; i >= 0; i -= 1) {
+      if (relevant[i]?.author === "agent") {
+        lastAgentIdx = i;
+        break;
+      }
+    }
+
+    const trailingUser = relevant
+      .slice(lastAgentIdx + 1)
+      .filter((rep) => rep.author === "user" && rep.status === "sent");
+
+    if (trailingUser.length === 0) {
+      continue;
+    }
+
+    const sec = sectionById.get(ann.sectionId);
+    const combined = trailingUser.map((rep) => rep.body.trim()).filter(Boolean).join(" / ");
+
+    pendingAnns.push({
+      latestAt: trailingUser.at(-1)?.createdAt ?? ann.updatedAt,
+      sectionLabel: sec?.label ?? ann.sectionId,
+      path: ann.path,
+      loc: formatLineRange(ann.startLine, ann.endLine, ann.side),
+      annotationId: ann.id,
+      title: ann.title,
+      excerpt: combined.length > 140 ? `${combined.slice(0, 140)}…` : combined,
+    });
+  }
+
+  const orderedAnns = pendingAnns
+    .toSorted((a, b) => a.latestAt - b.latestAt)
+    .slice(-maxItems)
+    .map(({ latestAt: _latestAt, ...rest }) => rest);
+
+  let lastGlobalAgentIdx = -1;
+
+  for (let i = review.generalReplies.length - 1; i >= 0; i -= 1) {
+    if (review.generalReplies[i]?.author === "agent") {
+      lastGlobalAgentIdx = i;
+      break;
+    }
+  }
+
+  const globalBodies = review.generalReplies
+    .slice(lastGlobalAgentIdx + 1)
+    .filter((rep) => rep.author === "user" && rep.status === "sent")
+    .map((rep) => rep.body.trim())
+    .filter((body) => body.length > 0 && !excludeGlobalBodies.has(body))
+    .slice(-4);
+
+  return {
+    annotations: orderedAnns,
+    globalBodies,
+  };
+}
+
+function formatSingleDraftEntry(item: DraftItem): string {
+  const loc = formatLineRange(item.startLine, item.endLine, item.side);
+  const entryLines: string[] = [];
+
+  if (item.kind === "annotation-reply") {
+    const refTitle =
+      item.annotationTitle !== undefined && item.annotationTitle.length > 0
+        ? `「${item.annotationTitle}」`
+        : `解释 \`${item.annotationId ?? ""}\``;
+
+    entryLines.push(
+      `**\`${item.path}\` (${loc})** — 回复 ${refTitle} (annotationId: \`${item.annotationId ?? ""}\`)`,
+    );
+
+    if (item.annotationExcerpt !== undefined && item.annotationExcerpt.length > 0) {
+      entryLines.push(`   > 原解释：${item.annotationExcerpt}`);
+    }
+
+    entryLines.push(`   意见：${item.body}`);
+  } else {
+    entryLines.push(`**\`${item.path}\` (${loc})** — 行内意见`);
+    entryLines.push(`   意见：${item.body}`);
+  }
+
+  return entryLines.join("\n");
+}
+
 export function formatReviewFeedbackPrompt(
   review: AiReviewDocument,
   items: readonly DraftItem[],
   generalNote?: string,
+  options?: FormatFeedbackOptions,
 ): string {
-  const trimmedNote = generalNote?.trim();
-  const hasGlobal = trimmedNote !== undefined && trimmedNote.length > 0;
-  const summaryParts: string[] = [];
+  const globalNotes: string[] = [];
+  const globalSet = new Set<string>();
+  const sectionEntriesByHeading = new Map<string, string[]>();
+  const rawExtras: string[] = [];
 
-  if (hasGlobal) {
-    summaryParts.push("全局意见");
+  const addGlobal = (note: string | undefined) => {
+    const trimmed = note?.trim();
+
+    if (trimmed !== undefined && trimmed.length > 0 && !globalSet.has(trimmed)) {
+      globalSet.add(trimmed);
+      globalNotes.push(trimmed);
+    }
+  };
+
+  const addSectionEntry = (heading: string, entry: string) => {
+    const list = sectionEntriesByHeading.get(heading) ?? [];
+
+    list.push(entry);
+    sectionEntriesByHeading.set(heading, list);
+  };
+
+  for (const queuedText of options?.mergedQueuedTexts ?? []) {
+    const extracted = extractQueuedFeedbackBody(queuedText);
+
+    for (const note of extracted.globalNotes) {
+      addGlobal(note);
+    }
+
+    for (const sec of extracted.sections) {
+      for (const entry of sec.entries) {
+        addSectionEntry(sec.heading, entry);
+      }
+    }
+
+    for (const extra of extracted.rawExtras) {
+      rawExtras.push(extra);
+    }
   }
 
-  if (items.length > 0) {
-    summaryParts.push(`${String(items.length)} 条局部意见`);
-  }
-
-  const metaText = summaryParts.length > 0 ? `${summaryParts.join(" + ")}，` : "";
-  const lines: string[] = [
-    `[Code Review] 「${review.title}」（${metaText}reviewId: \`${review.id}\`）`,
-  ];
-
-  if (hasGlobal) {
-    lines.push("", "### 全局意见", trimmedNote);
-  }
+  addGlobal(generalNote);
 
   const bySection = new Map<string, DraftItem[]>();
 
@@ -399,37 +659,121 @@ export function formatReviewFeedbackPrompt(
       continue;
     }
 
-    lines.push("", `### ${first.sectionLabel} (\`${first.sectionDirectory}\`)`);
+    const heading = `${first.sectionLabel} (\`${first.sectionDirectory}\`)`;
 
-    for (const [idx, item] of sectionItems.entries()) {
-      const loc = formatLineRange(item.startLine, item.endLine, item.side);
+    for (const item of sectionItems) {
+      addSectionEntry(heading, formatSingleDraftEntry(item));
+    }
+  }
 
-      if (item.kind === "annotation-reply") {
-        const refTitle =
-          item.annotationTitle !== undefined && item.annotationTitle.length > 0
-            ? `「${item.annotationTitle}」`
-            : `解释 \`${item.annotationId ?? ""}\``;
+  // Order headings by review.sections order first, then any custom headings preserved from queue.
+  const headingRank = new Map<string, number>(
+    review.sections.map((sec, idx) => [`${sec.label} (\`${sec.directory}\`)`, idx]),
+  );
+  const orderedHeadings = [...sectionEntriesByHeading.entries()].toSorted(
+    ([a], [b]) =>
+      (headingRank.get(a) ?? Number.MAX_SAFE_INTEGER) -
+      (headingRank.get(b) ?? Number.MAX_SAFE_INTEGER),
+  );
 
-        lines.push(
-          `${String(idx + 1)}. **\`${item.path}\` (${loc})** — 回复 ${refTitle} (annotationId: \`${item.annotationId ?? ""}\`)`,
-        );
+  const totalLocalEntries = orderedHeadings.reduce((acc, [, entries]) => acc + entries.length, 0);
 
-        if (item.annotationExcerpt !== undefined && item.annotationExcerpt.length > 0) {
-          lines.push(`   > 原解释：${item.annotationExcerpt}`);
+  // Track annotations & global texts already included in the main body so we don't duplicate them in the reminder.
+  const coveredAnnIds = new Set<string>();
+
+  for (const item of items) {
+    if (item.annotationId !== undefined) {
+      coveredAnnIds.add(item.annotationId);
+    }
+  }
+
+  for (const [, entries] of orderedHeadings) {
+    for (const entry of entries) {
+      for (const match of entry.matchAll(/\(annotationId:\s*`([^`]+)`\)/gu)) {
+        const annId = match[1];
+
+        if (annId !== undefined && annId.length > 0) {
+          coveredAnnIds.add(annId);
         }
-
-        lines.push(`   意见：${item.body}`);
-      } else {
-        lines.push(`${String(idx + 1)}. **\`${item.path}\` (${loc})** — 行内意见`);
-        lines.push(`   意见：${item.body}`);
       }
+    }
+  }
+
+  const unanswered =
+    options?.includeUnansweredReminder === false
+      ? { annotations: [], globalBodies: [] }
+      : unansweredSentFeedbackOf(review, coveredAnnIds, globalSet);
+  const unansweredCount = unanswered.annotations.length + unanswered.globalBodies.length;
+
+  const summaryParts: string[] = [];
+
+  if (globalNotes.length > 0) {
+    summaryParts.push(
+      globalNotes.length > 1 ? `${String(globalNotes.length)} 条全局意见` : "全局意见",
+    );
+  }
+
+  if (totalLocalEntries > 0) {
+    summaryParts.push(`${String(totalLocalEntries)} 条局部意见`);
+  }
+
+  if (unansweredCount > 0) {
+    summaryParts.push(`另附 ${String(unansweredCount)} 条此前未回复意见`);
+  }
+
+  const metaText = summaryParts.length > 0 ? `${summaryParts.join(" + ")}，` : "";
+  const lines: string[] = [
+    `[Code Review] 「${review.title}」（${metaText}reviewId: \`${review.id}\`）`,
+  ];
+
+  if (globalNotes.length > 0) {
+    lines.push("", "### 全局意见", globalNotes.join("\n---\n"));
+  }
+
+  for (const [heading, entries] of orderedHeadings) {
+    lines.push("", `### ${heading}`);
+
+    for (const [idx, entry] of entries.entries()) {
+      lines.push(`${String(idx + 1)}. ${entry}`);
+    }
+  }
+
+  if (rawExtras.length > 0) {
+    lines.push("", ...rawExtras);
+  }
+
+  if (unansweredCount > 0) {
+    lines.push(
+      "",
+      `### ${unansweredHeadingPrefix}（请与本次意见一并处理，并在 \`code_review_update\` 中统一答复）`,
+    );
+
+    for (const body of unanswered.globalBodies) {
+      const compact = body.length > 140 ? `${body.slice(0, 140)}…` : body;
+
+      lines.push(`- **全局意见**：${compact}`);
+    }
+
+    for (const item of unanswered.annotations) {
+      const refTitle =
+        item.title !== undefined && item.title.length > 0 ? `「${item.title}」` : "解释";
+
+      lines.push(
+        `- **[${item.sectionLabel}] \`${item.path}\` (${item.loc})** — ${refTitle} (annotationId: \`${item.annotationId}\`)：${item.excerpt}`,
+      );
     }
   }
 
   lines.push(
     "",
-    "请在修改代码或答复后，调用 `code_review_update`（用 `aiReplies` 回复对应 `annotationId`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里请以 `[Code Review] ` 开头回复 1~2 句简短结论并提醒到 Code Review 面板查看详情（便于主会话自动折叠，不要把详细解释重复贴一遍）。",
+    "请在修改代码或答复后，一次性调用 `code_review_update`（用 `aiReplies` 一并回复上述所有涉及的 `annotationId`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里请以 `[Code Review] ` 开头回复 1~2 句简短结论并提醒到 Code Review 面板查看详情（便于主会话自动折叠，不要把详细解释重复贴一遍）。",
   );
+
+  const hint = options?.delegationHint?.trim();
+
+  if (hint !== undefined && hint.length > 0) {
+    lines.push(hint);
+  }
 
   return lines.join("\n");
 }
