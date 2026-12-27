@@ -17,6 +17,7 @@ import { useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text } from "react-native";
 
 import {
+  busySendBehaviorOf,
   enterBehaviorOf,
   fontSizeRanges,
   layoutSettings,
@@ -43,6 +44,12 @@ const diffStyles = [
 const enterBehaviors = [
   { label: "Enter 发送，Shift+Enter 换行", value: "send" },
   { label: "Enter 换行，Ctrl/⌘+Enter 发送", value: "newline" },
+] as const;
+
+const busySendBehaviors = [
+  { label: "直接发入当前回合（steer，不支持时自动排队）", value: "steer" },
+  { label: "排队等本回合结束（queue）", value: "queue" },
+  { label: "中断当前回合立即处理（interrupt）", value: "interrupt" },
 ] as const;
 
 const diffSizes = sizeOptions(fontSizeRanges.diff);
@@ -275,6 +282,15 @@ export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
             options={enterBehaviors}
             onValueChange={(enterBehavior) => {
               void settings.change({ enterBehavior });
+            }}
+          />
+          <SettingsSelect
+            label="原对话忙碌时的发送方式"
+            hint="默认直接发入当前回合（steer），不中断正在执行的工具；如果该模型不支持回合中插话，Paseo 会自动退回排队并合并"
+            value={busySendBehaviorOf(settings.values)}
+            options={busySendBehaviors}
+            onValueChange={(busySendBehavior) => {
+              void settings.change({ busySendBehavior });
             }}
           />
         </SettingsCard>

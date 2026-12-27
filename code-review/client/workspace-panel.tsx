@@ -8,6 +8,7 @@ import { Pressable, StyleSheet, Text, View, processColor } from "react-native";
 
 import { aiReviewGitReposRpc } from "../shared/ai-review";
 import {
+  busySendBehaviorOf,
   enterBehaviorOf,
   layoutSettings,
   verificationDelegationOf,
@@ -204,6 +205,7 @@ export function ChangesPanel({ workspaceId, tab, theme }: PluginWorkspacePanelPr
                   workspaceId={workspaceId}
                   workspaceDirectory={directory}
                   hideWhitespace={view.hideWhitespace}
+                  busySendBehavior={busySendBehaviorOf(view)}
                   delegationConfig={verificationDelegationOf(view)}
                   onSwitchToLocalGit={(subdir, dirs) => {
                     setGitSubdir(subdir);

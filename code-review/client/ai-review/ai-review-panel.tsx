@@ -26,6 +26,7 @@ import {
 } from "../../shared/ai-review";
 import {
   buildVerificationFeedbackHint,
+  type BusySendBehavior,
   type VerificationDelegationConfig,
 } from "../../shared/settings";
 import { monospace } from "../diff-styles";
@@ -62,6 +63,7 @@ export interface AiReviewPanelProps {
   workspaceId: string;
   workspaceDirectory: string;
   hideWhitespace: boolean;
+  busySendBehavior: BusySendBehavior;
   delegationConfig: VerificationDelegationConfig;
   onSwitchToLocalGit: (subdir?: string, reviewDirs?: readonly string[]) => void;
   theme: PluginTheme;
@@ -504,6 +506,7 @@ export function AiReviewPanel({
   workspaceId,
   workspaceDirectory,
   hideWhitespace,
+  busySendBehavior,
   delegationConfig,
   onSwitchToLocalGit,
   theme,
@@ -1009,14 +1012,15 @@ export function AiReviewPanel({
         const agentHandle = paseo.agents.ref(targetId);
         const snapshot = await agentHandle.refresh().catch(() => null);
         const status = snapshot?.agent?.status;
-        const delivery = status === "running" ? "queue" : "steer";
+        const isBusy = status === "running";
+        const delivery = isBusy ? busySendBehavior : "steer";
 
-        // When the target agent is busy, coalesce any still-queued Code Review messages for this
-        // review into one combined message so the AI processes and replies to them all together.
+        // Coalesce any still-queued Code Review messages for this review into one combined message
+        // so whether we steer directly or queue, pending review feedback is delivered together.
         const withdrawnTexts: string[] = [];
 
         if (
-          delivery === "queue" &&
+          isBusy &&
           agentHandle.queue !== undefined &&
           typeof agentHandle.queue.list === "function"
         ) {
@@ -1089,14 +1093,19 @@ export function AiReviewPanel({
         );
         const priorCount = unansweredPrior.annotations.length + unansweredPrior.globalBodies.length;
 
-        toast.show(
-          withdrawnTexts.length > 0
-            ? `已与队列中待处理的 Code Review 意见合并，将在当前回合结束后一并发送给「${targetLabel}」。`
-            : delivery === "queue"
-              ? `已加入队列，等待当前回合结束后发送给「${targetLabel}」${priorCount > 0 ? "（并附带提醒一并回复此前未答复意见）" : ""}。`
-              : `已发送 ${String(totalCount)} 条意见回「${targetLabel}」${priorCount > 0 ? `（并提醒一并回复此前 ${String(priorCount)} 条未答复意见）` : ""}。`,
-          { variant: "success" },
-        );
+        const toastMessage = isBusy
+          ? delivery === "queue"
+            ? withdrawnTexts.length > 0
+              ? `已与队列中待处理的 Code Review 意见合并，将在当前回合结束后一并发送给「${targetLabel}」。`
+              : `已加入队列，等待当前回合结束后发送给「${targetLabel}」${priorCount > 0 ? "（并附带提醒一并回复此前未答复意见）" : ""}。`
+            : delivery === "interrupt"
+              ? `已中断当前回合，将${withdrawnTexts.length > 0 ? "合并后的" : ""}意见立即发送给「${targetLabel}」。`
+              : withdrawnTexts.length > 0
+                ? `已合并队列中待处理意见，直接发送给运行中的「${targetLabel}」。`
+                : `已直接发送给运行中的「${targetLabel}」（若该模型暂不支持回合中插话会自动排队）${priorCount > 0 ? "，并附带提醒一并回复此前未答复意见" : ""}。`
+          : `已发送 ${String(totalCount)} 条意见回「${targetLabel}」${priorCount > 0 ? `（并提醒一并回复此前 ${String(priorCount)} 条未答复意见）` : ""}。`;
+
+        toast.show(toastMessage, { variant: "success" });
 
         return true;
       } catch (error) {
@@ -1107,7 +1116,16 @@ export function AiReviewPanel({
         setSending(false);
       }
     },
-    [resolveTargetAgentId, paseo, delegationConfig, markSent, workspaceId, applyStoreUpdate, toast],
+    [
+      resolveTargetAgentId,
+      paseo,
+      busySendBehavior,
+      delegationConfig,
+      markSent,
+      workspaceId,
+      applyStoreUpdate,
+      toast,
+    ],
   );
 
   const sendAllFeedback = useCallback(async () => {

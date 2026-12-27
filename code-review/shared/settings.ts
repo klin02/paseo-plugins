@@ -46,6 +46,15 @@ export function enterBehaviorOf(view: { enterBehavior?: EnterBehavior | undefine
   return view.enterBehavior ?? "send";
 }
 
+export const busySendBehaviorSchema = z.enum(["steer", "queue", "interrupt"]);
+export type BusySendBehavior = z.infer<typeof busySendBehaviorSchema>;
+
+export function busySendBehaviorOf(view: {
+  busySendBehavior?: BusySendBehavior | undefined;
+}): BusySendBehavior {
+  return view.busySendBehavior ?? "steer";
+}
+
 export interface VerificationDelegationConfig {
   enabled: boolean;
   /** "same" (default) | "profile:<name>" | "provider:<provider[/model]>" | "custom" */
@@ -160,6 +169,8 @@ export const viewSettings = defineSettings({
   schema: z.object({
     // How Enter behaves in review reply and comment boxes (default: Enter sends, Shift+Enter inserts a newline).
     enterBehavior: enterBehaviorSchema.optional(),
+    // How review feedback is delivered while the target agent is running (default: "steer" to send directly into the active turn; falls back to queue if unsupported).
+    busySendBehavior: busySendBehaviorSchema.optional(),
     // Whether to instruct the main agent to delegate long build/lint/test verification tasks to a subagent (default: true).
     delegateVerificationTasks: z.boolean().optional(),
     // Which AI to use for delegated build/test subagents: "same" (default), "profile:<name>", "provider:<id>", or "custom".

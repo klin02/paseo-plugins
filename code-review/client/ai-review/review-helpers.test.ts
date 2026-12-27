@@ -4,6 +4,7 @@ import type { AiReviewDocument, ReviewAnnotation } from "../../shared/ai-review"
 import {
   buildVerificationDelegationPrompt,
   buildVerificationFeedbackHint,
+  busySendBehaviorOf,
   verificationDelegationOf,
 } from "../../shared/settings";
 import {
@@ -569,5 +570,9 @@ describe("queue coalescing and unanswered feedback reminders", () => {
 
     expect(buildVerificationDelegationPrompt(off)).toBeNull();
     expect(buildVerificationFeedbackHint(off)).toBeNull();
+
+    expect(busySendBehaviorOf({})).toBe("steer");
+    expect(busySendBehaviorOf({ busySendBehavior: "queue" })).toBe("queue");
+    expect(busySendBehaviorOf({ busySendBehavior: "interrupt" })).toBe("interrupt");
   });
 });
