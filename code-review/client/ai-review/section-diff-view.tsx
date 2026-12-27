@@ -35,6 +35,7 @@ import { Separator } from "../separator";
 import { rowKey, rowsOf, sides } from "../side-by-side";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
+import { scrollElementToTopInContainer } from "../web";
 import { useWindowFocus } from "../window-events";
 import {
   AnnotationCard,
@@ -699,6 +700,7 @@ function FileCard({
   unreadAnnotationIds,
   newAgentReplyAnnotationIds,
   hasDiffUpdate,
+  expandForTarget,
   onClearDiffUpdate,
   onClearAnnotationUnread,
   onLayoutFile,
@@ -730,6 +732,7 @@ function FileCard({
   unreadAnnotationIds: ReadonlySet<string>;
   newAgentReplyAnnotationIds: ReadonlySet<string>;
   hasDiffUpdate: boolean;
+  expandForTarget: boolean;
   onClearDiffUpdate: () => void;
   onClearAnnotationUnread: (annotationId: string) => void;
   onLayoutFile: (path: string, y: number) => void;
@@ -756,6 +759,12 @@ function FileCard({
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
   const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (expandForTarget) {
+      setCollapsed(false);
+    }
+  }, [expandForTarget]);
 
   const isError = "error" in file;
   const layout = useMemo(
@@ -1197,20 +1206,27 @@ export function SectionDiffView({
     }
   });
 
-  const tryScrollToAnchor = useCallback((target: { key: string; path: string }): boolean => {
-    const fileY = fileOffsetsRef.current.get(target.path);
+  const tryScrollToAnchor = useCallback(
+    (target: { key: string; path: string }): boolean => {
+      if (scrollElementToTopInContainer(mainScrollId, `${mainScrollId}__${target.key}`, 16)) {
+        return true;
+      }
 
-    if (fileY === undefined) {
-      return false;
-    }
+      const fileY = fileOffsetsRef.current.get(target.path);
+      const anchor = anchorOffsetsRef.current.get(target.key);
 
-    const anchor = anchorOffsetsRef.current.get(target.key);
-    const y = fileY + (anchor !== undefined && anchor.path === target.path ? anchor.yInFile : 0);
+      if (fileY === undefined || anchor === undefined || anchor.path !== target.path) {
+        return false;
+      }
 
-    mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 12), animated: true });
+      const y = fileY + anchor.yInFile;
 
-    return true;
-  }, []);
+      mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true });
+
+      return true;
+    },
+    [mainScrollId],
+  );
 
   const handleLayoutFile = useCallback(
     (path: string, y: number) => {
@@ -1240,12 +1256,31 @@ export function SectionDiffView({
 
   useEffect(() => {
     if (pendingScroll === null) {
-      return;
+      return () => {};
     }
 
     if (tryScrollToAnchor(pendingScroll)) {
       setPendingScroll(null);
+
+      return () => {};
     }
+
+    // Retry briefly after React commits newly selected file / expanded FileCard DOM nodes.
+    const t1 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 32);
+    const t2 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 120);
+
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
   }, [pendingScroll, selectedFile, diffQuery.data, tryScrollToAnchor]);
 
   // Only scroll when an explicit external jump (from Overview or top update banner) is requested.
@@ -1284,11 +1319,15 @@ export function SectionDiffView({
 
       onClearFileDiffUnread(section.id, item.path);
 
-      if (selectedFile !== null && selectedFile !== item.path) {
-        onSelectFile(item.path);
-      }
-
       const target = { key: item.key, path: item.path };
+      const switchingFile = selectedFile !== null && selectedFile !== item.path;
+
+      if (switchingFile) {
+        onSelectFile(item.path);
+        setPendingScroll(target);
+
+        return;
+      }
 
       if (!tryScrollToAnchor(target)) {
         setPendingScroll(target);
@@ -1910,6 +1949,7 @@ export function SectionDiffView({
                   unreadAnnotationIds={unreadAnnotationIds}
                   newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
                   hasDiffUpdate={unreadDiffPaths.has(file.path)}
+                  expandForTarget={pendingScroll?.path === file.path}
                   onClearDiffUpdate={() => {
                     onClearFileDiffUnread(section.id, file.path);
                   }}

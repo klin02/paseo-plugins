@@ -193,9 +193,12 @@ export function AnnotationCard({
 }: AnnotationCardProps): ReactElement {
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
+  const scrollContainerId = useContext(ScrollContainerIdContext);
   const { activeReplyAnnotationId, onActivateReply } = useContext(ActiveReplyContext);
   const replyInputId = useId();
   const composerBoxId = useId();
+  const cardAnchorId =
+    scrollContainerId !== null ? `${scrollContainerId}__ann:${annotation.id}` : undefined;
   const ensureComposerInView = useEnsureBoxInView(composerBoxId);
   const [focused, setFocused] = useState(false);
   const [showEarlierReplies, setShowEarlierReplies] = useState(false);
@@ -527,7 +530,7 @@ export function AnnotationCard({
   });
 
   return (
-    <View style={styles.card}>
+    <View nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.headerRow}>
         <Pressable
           accessibilityRole="button"
@@ -750,8 +753,11 @@ export function LineCommentCard({
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
+  const scrollContainerId = useContext(ScrollContainerIdContext);
   const editInputId = useId();
   const editBoxId = useId();
+  const cardAnchorId =
+    scrollContainerId !== null ? `${scrollContainerId}__cmt:${comment.id}` : undefined;
   const ensureEditInView = useEnsureBoxInView(editBoxId);
   const [editing, setEditing] = useState(false);
   const [editFocused, setEditFocused] = useState(false);
@@ -826,7 +832,7 @@ export function LineCommentCard({
   );
 
   return (
-    <View style={styles.card}>
+    <View nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.head}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Text style={styles.tag}>

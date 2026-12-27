@@ -196,6 +196,38 @@ export function scrollIntoView(id: string): void {
   }
 }
 
+// Scrolls `container` smoothly so `target` sits `topOffset` px below the container's top edge.
+// Returns true when both elements are present in the DOM and the scroll was dispatched.
+export function scrollElementToTopInContainer(
+  container: string,
+  target: string,
+  topOffset = 16,
+): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+
+  const scroller = document.querySelector(`#${CSS.escape(container)}`);
+  const element = scroller === null ? null : document.querySelector(`#${CSS.escape(target)}`);
+
+  if (scroller === null || element === null) {
+    return false;
+  }
+
+  const delta =
+    element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - topOffset;
+  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const nextScrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + delta));
+
+  if (typeof scroller.scrollTo === "function") {
+    scroller.scrollTo({ top: nextScrollTop, behavior: "smooth" });
+  } else {
+    scroller.scrollTop = nextScrollTop;
+  }
+
+  return true;
+}
+
 // Scrolls `container` smoothly only when `target` is clipped or too close to the top/bottom edge,
 // leaving breathing room so a focused reply composer and its action buttons stay inside the page.
 export function scrollElementIntoContainer(
