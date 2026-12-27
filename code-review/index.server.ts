@@ -1,7 +1,11 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
-import { discoverWorkspaceGitRepos, readAiReviewSectionDiff } from "./server/ai-review-diff";
+import {
+  discoverWorkspaceGitRepos,
+  listAiReviewSectionCommits,
+  readAiReviewSectionDiff,
+} from "./server/ai-review-diff";
 import {
   handleAiReviewDelete,
   handleAiReviewMarkSent,
@@ -49,6 +53,7 @@ import {
   aiReviewListRpc,
   aiReviewMarkSentRpc,
   aiReviewReplyRpc,
+  aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   aiReviewWatchRpc,
 } from "./shared/ai-review";
@@ -149,6 +154,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(aiReviewListRpc, listAiReviews);
   server.handle(aiReviewWatchRpc, watchAiReviews);
   server.handle(aiReviewSectionDiffRpc, readAiReviewSectionDiff);
+  server.handle(aiReviewSectionCommitsRpc, listAiReviewSectionCommits);
   server.handle(aiReviewGitReposRpc, discoverWorkspaceGitRepos);
   server.handle(aiReviewReplyRpc, handleAiReviewReply);
   server.handle(aiReviewMarkSentRpc, handleAiReviewMarkSent);

@@ -6,9 +6,12 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   GitRepoTargetInput,
   ReviewSection,
+  SectionCommit,
   SectionFileDiff,
+  SectionGitTarget,
   WorkspaceGitRepo,
   aiReviewGitReposRpc,
+  aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
 } from "../shared/ai-review";
 import { diffOf } from "./diff";
@@ -397,21 +400,37 @@ async function listGitFilesForSection(
   }
 }
 
+function effectiveGitTarget(
+  section: ReviewSection,
+  override?: SectionGitTarget | undefined,
+): SectionGitTarget {
+  return {
+    worktree: override?.worktree ?? section.git?.worktree,
+    branch: override?.branch ?? section.git?.branch,
+    baseBranch: override?.baseBranch ?? section.git?.baseBranch,
+  };
+}
+
 export async function readAiReviewSectionDiff({
   workspaceDirectory,
   section,
   hideWhitespace,
+  commitHash,
+  gitOverride,
 }: RpcInput<typeof aiReviewSectionDiffRpc>): Promise<RpcOutput<typeof aiReviewSectionDiffRpc>> {
+  const mergedGit = effectiveGitTarget(section, gitOverride);
   const resolvedDirectory = resolveSectionDirectory(
     workspaceDirectory,
-    section.git?.worktree ?? section.directory,
+    mergedGit.worktree ?? section.directory,
   );
+  const trimmedCommit = commitHash?.trim();
+  const isSingleCommit = trimmedCommit !== undefined && trimmedCommit.length > 0;
   const filterSet =
-    section.files !== undefined && section.files.length > 0
+    !isSingleCommit && section.files !== undefined && section.files.length > 0
       ? new Set(section.files.map(normalizeRelPath))
       : undefined;
 
-  if (section.source.kind === "patch") {
+  if (!isSingleCommit && section.source.kind === "patch") {
     const parsed = parseRawUnifiedPatch(section.source.patch).filter(
       (item) => filterSet === undefined || filterSet.has(item.path),
     );
@@ -445,7 +464,12 @@ export async function readAiReviewSectionDiff({
   }
 
   try {
-    const { baseArgs, entries } = await listGitFilesForSection(resolvedDirectory, section.source);
+    const effectiveSource: Exclude<ReviewSection["source"], { kind: "patch" }> = isSingleCommit
+      ? { kind: "commit", commit: trimmedCommit }
+      : section.source.kind === "patch"
+        ? { kind: "working" }
+        : section.source;
+    const { baseArgs, entries } = await listGitFilesForSection(resolvedDirectory, effectiveSource);
     const filtered =
       filterSet === undefined
         ? entries
@@ -681,6 +705,193 @@ async function inspectGitTarget(
     };
   } catch {
     return null;
+  }
+}
+
+async function verifyCommitRef(repoDir: string, ref: string): Promise<boolean> {
+  const out = (
+    await git(repoDir, "rev-parse", ["--verify", "--quiet", `${ref}^{commit}`]).catch(() =>
+      Buffer.alloc(0),
+    )
+  )
+    .toString("utf8")
+    .split("\n")[0]
+    ?.trim();
+
+  return out !== undefined && commitHashPattern.test(out);
+}
+
+function parseLogCommitsZ(buf: Buffer): SectionCommit[] {
+  const records = buf.toString("utf8").split("\0");
+  const commits: SectionCommit[] = [];
+
+  for (const raw of records) {
+    const record = raw.trim();
+
+    if (record.length === 0) {
+      continue;
+    }
+
+    const parts = record.split("\x1f");
+    const hash = parts[0]?.trim() ?? "";
+    const short = parts[1]?.trim() ?? "";
+    const subject = parts[2]?.trim() ?? "";
+    const author = parts[3]?.trim() ?? "";
+    const authoredAt = Number.parseInt(parts[4]?.trim() ?? "0", 10);
+
+    if (hash.length === 0) {
+      continue;
+    }
+
+    commits.push({
+      hash,
+      short: short || hash.slice(0, 8),
+      subject: subject || "(no subject)",
+      author,
+      authoredAt: Number.isFinite(authoredAt) ? authoredAt : 0,
+    });
+  }
+
+  return commits;
+}
+
+export async function listAiReviewSectionCommits({
+  workspaceDirectory,
+  section,
+  gitOverride,
+}: RpcInput<typeof aiReviewSectionCommitsRpc>): Promise<
+  RpcOutput<typeof aiReviewSectionCommitsRpc>
+> {
+  const mergedGit = effectiveGitTarget(section, gitOverride);
+  const resolvedDirectory = resolveSectionDirectory(
+    workspaceDirectory,
+    mergedGit.worktree ?? section.directory,
+  );
+
+  try {
+    const info = await stat(resolvedDirectory);
+
+    if (!info.isDirectory()) {
+      return {
+        resolvedDirectory,
+        commits: [],
+        error: `目录不存在或不是文件夹: ${resolvedDirectory}`,
+      };
+    }
+  } catch {
+    return {
+      resolvedDirectory,
+      commits: [],
+      error: `无法访问目录: ${resolvedDirectory}`,
+    };
+  }
+
+  try {
+    const topOut = (await git(resolvedDirectory, "rev-parse", ["--show-toplevel"]))
+      .toString("utf8")
+      .split("\n")[0]
+      ?.trim();
+
+    if (topOut === undefined || topOut.length === 0) {
+      return {
+        resolvedDirectory,
+        commits: [],
+        error: "该目录不是 Git 仓库，无法读取提交列表。",
+      };
+    }
+
+    const repoDir = resolve(topOut);
+    const branchRaw = (
+      await git(repoDir, "rev-parse", ["--abbrev-ref", "HEAD"]).catch(() => Buffer.from("HEAD"))
+    )
+      .toString("utf8")
+      .split("\n")[0]
+      ?.trim();
+    const branch = branchRaw && branchRaw.length > 0 ? branchRaw : "HEAD";
+
+    const requestedHead =
+      mergedGit.branch?.trim() ||
+      (section.source.kind === "range" &&
+      section.source.to !== undefined &&
+      section.source.to !== "WORKTREE"
+        ? section.source.to
+        : section.source.kind === "commit"
+          ? section.source.commit
+          : undefined);
+    const headRef = requestedHead && requestedHead.length > 0 ? requestedHead : "HEAD";
+
+    if (!(await verifyCommitRef(repoDir, headRef))) {
+      return {
+        resolvedDirectory: repoDir,
+        branch,
+        headRef,
+        commits: [],
+        error: `找不到目标分支或提交引用: ${headRef}`,
+      };
+    }
+
+    const requestedBase =
+      mergedGit.baseBranch?.trim() ||
+      (section.source.kind === "range"
+        ? section.source.from
+        : section.source.kind === "commit"
+          ? `${section.source.commit}^`
+          : undefined);
+
+    let resolvedBase: string | undefined;
+
+    if (requestedBase !== undefined && requestedBase.length > 0) {
+      if (await verifyCommitRef(repoDir, requestedBase)) {
+        resolvedBase = requestedBase;
+      } else if (section.source.kind !== "commit") {
+        return {
+          resolvedDirectory: repoDir,
+          branch,
+          headRef,
+          baseRef: requestedBase,
+          commits: [],
+          error: `找不到基准分支或提交引用: ${requestedBase}`,
+        };
+      }
+    } else {
+      const candidates = ["@{u}", "origin/HEAD", "origin/master", "origin/main", "master", "main"];
+
+      for (const candidate of candidates) {
+        if (candidate === branch || candidate === headRef) {
+          continue;
+        }
+
+        if (await verifyCommitRef(repoDir, candidate)) {
+          resolvedBase = candidate;
+          break;
+        }
+      }
+    }
+
+    const logFormat = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at";
+    const logArgs =
+      resolvedBase !== undefined
+        ? ["--reverse", "--no-merges", "--max-count=100", logFormat, `${resolvedBase}..${headRef}`]
+        : section.source.kind === "commit"
+          ? ["-n", "1", logFormat, headRef]
+          : ["--reverse", "--no-merges", "--max-count=20", logFormat, headRef];
+
+    const out = await git(repoDir, "log", logArgs);
+    const commits = parseLogCommitsZ(out);
+
+    return {
+      resolvedDirectory: repoDir,
+      branch,
+      ...(resolvedBase !== undefined ? { baseRef: resolvedBase } : {}),
+      headRef,
+      commits,
+    };
+  } catch (error) {
+    return {
+      resolvedDirectory,
+      commits: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 

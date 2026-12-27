@@ -8,18 +8,21 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   View,
   processColor,
   type ScrollView as NativeScrollView,
 } from "react-native";
 
 import {
+  aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   type AiReviewDocument,
   type LineComment,
   type ReviewAnnotation,
   type ReviewSection,
   type SectionFileDiff,
+  type SectionGitTarget,
 } from "../../shared/ai-review";
 import { watchRpc } from "../../shared/changes";
 import type { diffRpc } from "../../shared/diff";
@@ -54,6 +57,7 @@ import {
   isLineInAnnotation,
   lineAnchorKey,
   matchAnnotationsToHunks,
+  parseManualGitTargetInput,
   sectionGuideItemsOf,
   sourceBadgeLabel,
   type SectionGuideItem,
@@ -85,6 +89,8 @@ export interface SectionDiffViewProps {
   workspaceDirectory: string;
   review: AiReviewDocument;
   section: ReviewSection;
+  gitOverride?: SectionGitTarget | undefined;
+  onChangeGitOverride: (next: SectionGitTarget | null) => void;
   hideWhitespace: boolean;
   diffMode: DiffMode;
   explanationPlacement: ExplanationPlacement;
@@ -1093,6 +1099,8 @@ export function SectionDiffView({
   workspaceDirectory,
   review,
   section,
+  gitOverride,
+  onChangeGitOverride,
   hideWhitespace,
   diffMode,
   explanationPlacement,
@@ -1128,9 +1136,15 @@ export function SectionDiffView({
   const { onActivateReply } = useContext(ActiveReplyContext);
   const mainScrollId = useId();
   const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
+  const readSectionCommits = useRpc(aiReviewSectionCommitsRpc);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [filesPaneOpen, setFilesPaneOpen] = useState(true);
   const [guidePaneOpen, setGuidePaneOpen] = useState(true);
+  const [viewScope, setViewScope] = useState<"all" | "commit">("all");
+  const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null);
+  const [commitFileFilter, setCommitFileFilter] = useState<string | null>(null);
+  const [editingGitBinding, setEditingGitBinding] = useState(false);
+  const [gitBindingDraft, setGitBindingDraft] = useState("");
   const [activeGuideKey, setActiveGuideKey] = useState<string | null>(null);
   const [commenting, setCommenting] = useState<CommentDraftAnchor | null>(null);
   const [pendingScroll, setPendingScroll] = useState<{ key: string; path: string } | null>(null);
@@ -1140,12 +1154,63 @@ export function SectionDiffView({
   const anchorOffsetsRef = useRef(new Map<string, { path: string; yInFile: number }>());
   const fileVersionsBySectionRef = useRef(new Map<string, Map<string, string>>());
 
+  // Reset per-commit selection when switching sections.
+  useEffect(() => {
+    setViewScope("all");
+    setSelectedCommitHash(null);
+    setCommitFileFilter(null);
+    setEditingGitBinding(false);
+  }, [review.id, section.id]);
+
+  const commitsQuery = useQuery({
+    queryKey: [
+      "ai-code-review",
+      "section-commits",
+      workspaceDirectory,
+      section.id,
+      section.directory,
+      section.source.kind === "patch" ? "patch" : section.source,
+      section.git,
+      gitOverride,
+      refreshToken,
+    ],
+    queryFn: () =>
+      readSectionCommits({
+        workspaceDirectory,
+        section,
+        ...(gitOverride !== undefined ? { gitOverride } : {}),
+      }),
+    placeholderData: (previousData) => previousData,
+  });
+
+  const commits = commitsQuery.data?.commits ?? [];
+  const activeCommit = useMemo(() => {
+    if (viewScope !== "commit" || commits.length === 0) {
+      return undefined;
+    }
+
+    if (selectedCommitHash !== null) {
+      const found = commits.find((c) => c.hash === selectedCommitHash);
+
+      if (found !== undefined) {
+        return found;
+      }
+    }
+
+    return commits[0];
+  }, [viewScope, commits, selectedCommitHash]);
+
+  const activeCommitIndex =
+    activeCommit !== undefined ? commits.findIndex((c) => c.hash === activeCommit.hash) : -1;
+
   const diffQuery = useQuery({
     queryKey: [
       "ai-code-review",
       "section-diff",
       workspaceDirectory,
       section,
+      gitOverride,
+      activeCommit?.hash ?? null,
       hideWhitespace,
       refreshToken,
     ],
@@ -1154,11 +1219,17 @@ export function SectionDiffView({
         workspaceDirectory,
         section,
         hideWhitespace,
+        ...(activeCommit !== undefined ? { commitHash: activeCommit.hash } : {}),
+        ...(gitOverride !== undefined ? { gitOverride } : {}),
       }),
     placeholderData: (previousData) => previousData,
   });
 
   useEffect(() => {
+    if (viewScope !== "all") {
+      return;
+    }
+
     const files = diffQuery.data?.files;
 
     if (files === undefined) {
@@ -1305,6 +1376,7 @@ export function SectionDiffView({
       return;
     }
 
+    setViewScope("all");
     setActiveGuideKey(scrollRequest.key);
     setPendingScroll({ key: scrollRequest.key, path: scrollRequest.path });
   }, [scrollRequest]);
@@ -1388,9 +1460,15 @@ export function SectionDiffView({
     return map;
   }, [sectionComments]);
 
-  // Combine git-diff files with any annotated files that might not have hunks yet.
+  // Combine git-diff files with any annotated files (only in "all" mode; in per-commit mode show
+  // strictly the files touched by the selected commit).
   const allFiles = useMemo<SectionFileDiff[]>(() => {
     const raw = diffQuery.data?.files ?? [];
+
+    if (viewScope === "commit") {
+      return raw;
+    }
+
     const seen = new Set(raw.map((f) => f.path));
     const extra: SectionFileDiff[] = [];
 
@@ -1411,17 +1489,19 @@ export function SectionDiffView({
     }
 
     return [...raw, ...extra];
-  }, [diffQuery.data?.files, annotationsByFile]);
+  }, [diffQuery.data?.files, annotationsByFile, viewScope]);
+
+  const effectiveFileFilter = viewScope === "commit" ? commitFileFilter : selectedFile;
 
   const displayedFiles = useMemo(() => {
-    if (selectedFile === null) {
+    if (effectiveFileFilter === null) {
       return allFiles;
     }
 
-    const match = allFiles.filter((f) => f.path === selectedFile);
+    const match = allFiles.filter((f) => f.path === effectiveFileFilter);
 
     return match.length > 0 ? match : allFiles;
-  }, [allFiles, selectedFile]);
+  }, [allFiles, effectiveFileFilter]);
 
   const showSidebar = sidebarOpen && panelWidth >= 700;
   const defaultSidebarWidth = panelWidth >= 1200 ? 260 : 228;
@@ -1649,6 +1729,105 @@ export function SectionDiffView({
           fontSize: fonts.text,
           color: theme.colors.foregroundMuted,
         },
+        scopeSwitch: {
+          flexDirection: "row",
+          borderWidth: 1,
+          borderRadius: 5,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          overflow: "hidden",
+        },
+        scopeBtn: {
+          paddingHorizontal: 8,
+          paddingVertical: 3,
+        },
+        scopeBtnActive: {
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.16) ?? theme.colors.surface1,
+        },
+        scopeText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.foregroundMuted,
+        },
+        scopeTextActive: {
+          color: theme.colors.accent,
+        },
+        bindRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        bindInput: {
+          flex: 1,
+          minWidth: 0,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          color: theme.colors.foreground,
+          fontSize: fonts.small,
+        },
+        bindSaveBtn: {
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          borderRadius: 5,
+          backgroundColor: theme.colors.accent,
+        },
+        bindSaveText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.surface0,
+        },
+        commitBanner: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 9,
+          marginBottom: 12,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.4) ?? theme.colors.border,
+          backgroundColor:
+            tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface1,
+        },
+        commitHashPill: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 4,
+          backgroundColor: theme.colors.surface0,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        commitHashText: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        commitSubjectText: {
+          flex: 1,
+          minWidth: 160,
+          fontSize: fonts.text,
+          fontWeight: "600",
+          color: theme.colors.foreground,
+        },
+        commitNavBtn: {
+          paddingHorizontal: 7,
+          paddingVertical: 3,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
       }),
     [theme, fonts],
   );
@@ -1685,206 +1864,365 @@ export function SectionDiffView({
       {showSidebar ? (
         <>
           <View style={[styles.sidebar, { width: sidebarWidth }]}>
-            <View style={filesPaneOpen ? styles.sidebarPane : undefined}>
-              <View style={styles.sidebarHeader}>
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.sidebarHeaderLeft}
-                  onPress={() => {
-                    setFilesPaneOpen((open) => !open);
-                  }}
-                >
-                  <Icon
-                    name={filesPaneOpen ? "ChevronDown" : "ChevronRight"}
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text style={styles.sidebarTitle} numberOfLines={1}>
-                    文件导览 ({String(allFiles.length)})
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    setSidebarOpen(false);
-                  }}
-                >
-                  <Icon name="PanelLeft" size={14} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-            {filesPaneOpen ? (
-              <ScrollView style={{ flex: 1 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  style={[styles.fileRow, selectedFile === null && styles.fileRowActive]}
-                  onPress={() => {
-                    onSelectFile(null);
-                  }}
-                >
-                  <Text style={[styles.fileName, { fontWeight: "600", flex: 1 }]}>
-                    全部文件 ({String(allFiles.length)})
-                  </Text>
-                  {sectionAnnotations.length > 0 ? (
-                    <View style={styles.countChip}>
-                      <Text style={styles.countChipText}>{String(sectionAnnotations.length)}</Text>
-                    </View>
-                  ) : null}
-                </Pressable>
-
-                {allFiles.map((file) => {
-                  const parts = file.path.split("/");
-                  const name = parts.at(-1) ?? file.path;
-                  const parent = parts.slice(0, -1).join("/");
-                  const annCount = annotationsByFile.get(file.path)?.length ?? 0;
-                  const hasDraft = fileHasDraft(file.path);
-                  const hasUpdate = fileHasUnreadUpdate(file.path);
-
-                  return (
+            {viewScope === "commit" ? (
+              <>
+                <View style={filesPaneOpen ? styles.sidebarPane : undefined}>
+                  <View style={styles.sidebarHeader}>
                     <Pressable
-                      key={file.path}
                       accessibilityRole="button"
-                      style={[styles.fileRow, selectedFile === file.path && styles.fileRowActive]}
+                      style={styles.sidebarHeaderLeft}
                       onPress={() => {
-                        onClearFileDiffUnread(section.id, file.path);
-                        onSelectFile(file.path);
-                        scrollToTop(mainScrollId);
+                        setFilesPaneOpen((open) => !open);
                       }}
                     >
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text style={styles.fileName} numberOfLines={1}>
-                          {name}
-                        </Text>
-                        {parent.length > 0 ? (
-                          <Text style={styles.fileDir} numberOfLines={1}>
-                            {parent}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {hasUpdate ? (
-                        <View style={styles.updatePill}>
-                          <Text style={styles.updatePillText}>更新</Text>
-                        </View>
-                      ) : null}
-                      {hasDraft ? <View style={styles.draftDot} /> : null}
-                      {annCount > 0 ? (
-                        <View style={styles.countChip}>
-                          <Text style={styles.countChipText}>{String(annCount)}</Text>
-                        </View>
-                      ) : null}
+                      <Icon
+                        name={filesPaneOpen ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={styles.sidebarTitle} numberOfLines={1}>
+                        分支 Commit ({String(commits.length)})
+                      </Text>
                     </Pressable>
-                  );
-                })}
-              </ScrollView>
-            ) : null}
-          </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSidebarOpen(false);
+                      }}
+                    >
+                      <Icon name="PanelLeft" size={14} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+                  {filesPaneOpen ? (
+                    <ScrollView style={{ flex: 1 }}>
+                      {commitsQuery.isPending && commits.length === 0 ? (
+                        <Text style={styles.guideEmpty}>正在读取分支提交列表…</Text>
+                      ) : commits.length === 0 ? (
+                        <Text style={styles.guideEmpty}>
+                          {commitsQuery.data?.error ??
+                            "当前分支相对基准分支暂无新增提交（可点右上角「绑定分支/路径」指定 worktree 或 base..branch）。"}
+                        </Text>
+                      ) : (
+                        commits.map((commit, idx) => {
+                          const isCurrent = commit.hash === activeCommit?.hash;
 
-          <View style={[styles.sidebarPaneDivider, guidePaneOpen ? styles.sidebarPane : undefined]}>
-            <View style={styles.sidebarHeader}>
-              <Pressable
-                accessibilityRole="button"
-                style={styles.sidebarHeaderLeft}
-                onPress={() => {
-                  setGuidePaneOpen((open) => !open);
-                }}
-              >
-                <Icon
-                  name={guidePaneOpen ? "ChevronDown" : "ChevronRight"}
-                  size={13}
-                  color={theme.colors.foregroundMuted}
-                />
-                <Text style={styles.sidebarTitle} numberOfLines={1}>
-                  意见与解释导览 ({String(guideItems.length)})
-                </Text>
-              </Pressable>
-            </View>
-            {guidePaneOpen ? (
-              <ScrollView style={{ flex: 1 }}>
-                {guideItems.length === 0 ? (
-                  <Text style={styles.guideEmpty}>当前子目录暂无解释或意见。</Text>
-                ) : (
-                  guideItems.map((item) => {
-                    const fileShort = item.path.split("/").at(-1) ?? item.path;
-                    const meta =
-                      item.category !== undefined ? categoryMeta(item.category) : undefined;
-                    const dotColor =
-                      item.kind === "line-comment"
-                        ? theme.colors.statusWarning
-                        : meta !== undefined
-                          ? guideToneColor(theme, meta.tone)
-                          : theme.colors.accent;
-                    const isActive =
-                      activeGuideKey === item.key ||
-                      (item.kind === "annotation" && activeAnnotationId === item.id);
-                    const hasUnread =
-                      item.kind === "annotation" && unreadAnnotationIds.has(item.id);
-                    const hasNewReply =
-                      item.kind === "annotation" && newAgentReplyAnnotationIds.has(item.id);
-                    const hasLiveDraft =
-                      item.kind === "annotation"
-                        ? draftTextOf(item.id).trim().length > 0
-                        : item.hasDraft;
+                          return (
+                            <Pressable
+                              key={commit.hash}
+                              accessibilityRole="button"
+                              style={[styles.guideRow, isCurrent && styles.fileRowActive]}
+                              onPress={() => {
+                                setSelectedCommitHash(commit.hash);
+                                setCommitFileFilter(null);
+                                scrollToTop(mainScrollId);
+                              }}
+                            >
+                              <View style={styles.guideRowHead}>
+                                <Text style={styles.guideStep}>#{String(idx + 1)}</Text>
+                                <Text style={styles.commitHashText}>{commit.short}</Text>
+                                <Text style={styles.guideTitle} numberOfLines={1}>
+                                  {commit.subject}
+                                </Text>
+                              </View>
+                              {commit.author.length > 0 ? (
+                                <Text style={styles.guideMeta} numberOfLines={1}>
+                                  {commit.author}
+                                </Text>
+                              ) : null}
+                            </Pressable>
+                          );
+                        })
+                      )}
+                    </ScrollView>
+                  ) : null}
+                </View>
 
-                    return (
+                <View
+                  style={[styles.sidebarPaneDivider, guidePaneOpen ? styles.sidebarPane : undefined]}
+                >
+                  <View style={styles.sidebarHeader}>
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.sidebarHeaderLeft}
+                      onPress={() => {
+                        setGuidePaneOpen((open) => !open);
+                      }}
+                    >
+                      <Icon
+                        name={guidePaneOpen ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={styles.sidebarTitle} numberOfLines={1}>
+                        本 Commit 文件 ({String(allFiles.length)})
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {guidePaneOpen ? (
+                    <ScrollView style={{ flex: 1 }}>
                       <Pressable
-                        key={item.key}
                         accessibilityRole="button"
-                        style={[styles.guideRow, isActive && styles.fileRowActive]}
+                        style={[styles.fileRow, commitFileFilter === null && styles.fileRowActive]}
                         onPress={() => {
-                          jumpToGuideItem(item);
+                          setCommitFileFilter(null);
+                          scrollToTop(mainScrollId);
                         }}
                       >
-                        <View style={styles.guideRowHead}>
-                          <View style={[styles.guideDot, { backgroundColor: dotColor }]} />
-                          {item.order !== undefined ? (
-                            <Text style={styles.guideStep}>#{String(item.order)}</Text>
-                          ) : null}
-                          <Text
-                            style={[
-                              styles.guideTitle,
-                              item.resolved && { color: theme.colors.foregroundMuted },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {item.title}
-                          </Text>
-                          {hasUnread ? (
-                            <View style={styles.updatePill}>
-                              <Text style={styles.updatePillText}>
-                                {hasNewReply ? "新回复" : "已更新"}
-                              </Text>
-                            </View>
-                          ) : null}
-                          {item.resolved ? (
-                            <Icon name="Check" size={12} color={theme.colors.statusSuccess} />
-                          ) : null}
-                          {hasLiveDraft ? <View style={styles.draftDot} /> : null}
-                        </View>
-                        <Text style={styles.guideMeta} numberOfLines={1}>
-                          {fileShort} · {formatLineRange(item.startLine, item.endLine, item.side)}
-                          {meta !== undefined ? ` · ${meta.label}` : " · 行内意见"}
-                          {item.replyCount > 0 ? ` · ${String(item.replyCount)}回复` : ""}
+                        <Text style={[styles.fileName, { fontWeight: "600", flex: 1 }]}>
+                          全部文件 ({String(allFiles.length)})
                         </Text>
                       </Pressable>
-                    );
-                  })
-                )}
-              </ScrollView>
-            ) : null}
+                      {allFiles.map((file) => {
+                        const parts = file.path.split("/");
+                        const name = parts.at(-1) ?? file.path;
+                        const parent = parts.slice(0, -1).join("/");
+
+                        return (
+                          <Pressable
+                            key={file.path}
+                            accessibilityRole="button"
+                            style={[
+                              styles.fileRow,
+                              commitFileFilter === file.path && styles.fileRowActive,
+                            ]}
+                            onPress={() => {
+                              setCommitFileFilter(file.path);
+                              scrollToTop(mainScrollId);
+                            }}
+                          >
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text style={styles.fileName} numberOfLines={1}>
+                                {name}
+                              </Text>
+                              {parent.length > 0 ? (
+                                <Text style={styles.fileDir} numberOfLines={1}>
+                                  {parent}
+                                </Text>
+                              ) : null}
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  ) : null}
+                </View>
+              </>
+            ) : (
+              <>
+                <View style={filesPaneOpen ? styles.sidebarPane : undefined}>
+                  <View style={styles.sidebarHeader}>
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.sidebarHeaderLeft}
+                      onPress={() => {
+                        setFilesPaneOpen((open) => !open);
+                      }}
+                    >
+                      <Icon
+                        name={filesPaneOpen ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={styles.sidebarTitle} numberOfLines={1}>
+                        文件导览 ({String(allFiles.length)})
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSidebarOpen(false);
+                      }}
+                    >
+                      <Icon name="PanelLeft" size={14} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+                  {filesPaneOpen ? (
+                    <ScrollView style={{ flex: 1 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        style={[styles.fileRow, selectedFile === null && styles.fileRowActive]}
+                        onPress={() => {
+                          onSelectFile(null);
+                        }}
+                      >
+                        <Text style={[styles.fileName, { fontWeight: "600", flex: 1 }]}>
+                          全部文件 ({String(allFiles.length)})
+                        </Text>
+                        {sectionAnnotations.length > 0 ? (
+                          <View style={styles.countChip}>
+                            <Text style={styles.countChipText}>
+                              {String(sectionAnnotations.length)}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </Pressable>
+
+                      {allFiles.map((file) => {
+                        const parts = file.path.split("/");
+                        const name = parts.at(-1) ?? file.path;
+                        const parent = parts.slice(0, -1).join("/");
+                        const annCount = annotationsByFile.get(file.path)?.length ?? 0;
+                        const hasDraft = fileHasDraft(file.path);
+                        const hasUpdate = fileHasUnreadUpdate(file.path);
+
+                        return (
+                          <Pressable
+                            key={file.path}
+                            accessibilityRole="button"
+                            style={[
+                              styles.fileRow,
+                              selectedFile === file.path && styles.fileRowActive,
+                            ]}
+                            onPress={() => {
+                              onClearFileDiffUnread(section.id, file.path);
+                              onSelectFile(file.path);
+                              scrollToTop(mainScrollId);
+                            }}
+                          >
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text style={styles.fileName} numberOfLines={1}>
+                                {name}
+                              </Text>
+                              {parent.length > 0 ? (
+                                <Text style={styles.fileDir} numberOfLines={1}>
+                                  {parent}
+                                </Text>
+                              ) : null}
+                            </View>
+                            {hasUpdate ? (
+                              <View style={styles.updatePill}>
+                                <Text style={styles.updatePillText}>更新</Text>
+                              </View>
+                            ) : null}
+                            {hasDraft ? <View style={styles.draftDot} /> : null}
+                            {annCount > 0 ? (
+                              <View style={styles.countChip}>
+                                <Text style={styles.countChipText}>{String(annCount)}</Text>
+                              </View>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  ) : null}
+                </View>
+
+                <View
+                  style={[styles.sidebarPaneDivider, guidePaneOpen ? styles.sidebarPane : undefined]}
+                >
+                  <View style={styles.sidebarHeader}>
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.sidebarHeaderLeft}
+                      onPress={() => {
+                        setGuidePaneOpen((open) => !open);
+                      }}
+                    >
+                      <Icon
+                        name={guidePaneOpen ? "ChevronDown" : "ChevronRight"}
+                        size={13}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text style={styles.sidebarTitle} numberOfLines={1}>
+                        意见与解释导览 ({String(guideItems.length)})
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {guidePaneOpen ? (
+                    <ScrollView style={{ flex: 1 }}>
+                      {guideItems.length === 0 ? (
+                        <Text style={styles.guideEmpty}>当前子目录暂无解释或意见。</Text>
+                      ) : (
+                        guideItems.map((item) => {
+                          const fileShort = item.path.split("/").at(-1) ?? item.path;
+                          const meta =
+                            item.category !== undefined ? categoryMeta(item.category) : undefined;
+                          const dotColor =
+                            item.kind === "line-comment"
+                              ? theme.colors.statusWarning
+                              : meta !== undefined
+                                ? guideToneColor(theme, meta.tone)
+                                : theme.colors.accent;
+                          const isActive =
+                            activeGuideKey === item.key ||
+                            (item.kind === "annotation" && activeAnnotationId === item.id);
+                          const hasUnread =
+                            item.kind === "annotation" && unreadAnnotationIds.has(item.id);
+                          const hasNewReply =
+                            item.kind === "annotation" && newAgentReplyAnnotationIds.has(item.id);
+                          const hasLiveDraft =
+                            item.kind === "annotation"
+                              ? draftTextOf(item.id).trim().length > 0
+                              : item.hasDraft;
+
+                          return (
+                            <Pressable
+                              key={item.key}
+                              accessibilityRole="button"
+                              style={[styles.guideRow, isActive && styles.fileRowActive]}
+                              onPress={() => {
+                                jumpToGuideItem(item);
+                              }}
+                            >
+                              <View style={styles.guideRowHead}>
+                                <View style={[styles.guideDot, { backgroundColor: dotColor }]} />
+                                {item.order !== undefined ? (
+                                  <Text style={styles.guideStep}>#{String(item.order)}</Text>
+                                ) : null}
+                                <Text
+                                  style={[
+                                    styles.guideTitle,
+                                    item.resolved && { color: theme.colors.foregroundMuted },
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {item.title}
+                                </Text>
+                                {hasUnread ? (
+                                  <View style={styles.updatePill}>
+                                    <Text style={styles.updatePillText}>
+                                      {hasNewReply ? "新回复" : "已更新"}
+                                    </Text>
+                                  </View>
+                                ) : null}
+                                {item.resolved ? (
+                                  <Icon
+                                    name="Check"
+                                    size={12}
+                                    color={theme.colors.statusSuccess}
+                                  />
+                                ) : null}
+                                {hasLiveDraft ? <View style={styles.draftDot} /> : null}
+                              </View>
+                              <Text style={styles.guideMeta} numberOfLines={1}>
+                                {fileShort} ·{" "}
+                                {formatLineRange(item.startLine, item.endLine, item.side)}
+                                {meta !== undefined ? ` · ${meta.label}` : " · 行内意见"}
+                                {item.replyCount > 0 ? ` · ${String(item.replyCount)}回复` : ""}
+                              </Text>
+                            </Pressable>
+                          );
+                        })
+                      )}
+                    </ScrollView>
+                  ) : null}
+                </View>
+              </>
+            )}
           </View>
-        </View>
-        <Separator
-          width={sidebarWidth}
-          onResize={(wanted) => {
-            onChangeSidebarWidth(clampSidebarWidth(wanted));
-          }}
-          onResized={(wanted) => {
-            onChangeSidebarWidth(clampSidebarWidth(wanted));
-          }}
-          onFit={() => {
-            onChangeSidebarWidth(null);
-          }}
-          theme={theme}
-        />
+          <Separator
+            width={sidebarWidth}
+            onResize={(wanted) => {
+              onChangeSidebarWidth(clampSidebarWidth(wanted));
+            }}
+            onResized={(wanted) => {
+              onChangeSidebarWidth(clampSidebarWidth(wanted));
+            }}
+            onFit={() => {
+              onChangeSidebarWidth(null);
+            }}
+            theme={theme}
+          />
         </>
       ) : null}
 
@@ -1900,36 +2238,146 @@ export function SectionDiffView({
               <Icon name="PanelLeft" size={15} color={theme.colors.foregroundMuted} />
             </Pressable>
           ) : null}
+
+          <View style={styles.scopeSwitch}>
+            <Pressable
+              accessibilityRole="button"
+              style={[styles.scopeBtn, viewScope === "all" && styles.scopeBtnActive]}
+              onPress={() => {
+                setViewScope("all");
+                scrollToTop(mainScrollId);
+              }}
+            >
+              <Text style={[styles.scopeText, viewScope === "all" && styles.scopeTextActive]}>
+                全部改动
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              style={[styles.scopeBtn, viewScope === "commit" && styles.scopeBtnActive]}
+              onPress={() => {
+                setViewScope("commit");
+                setCommitFileFilter(null);
+                scrollToTop(mainScrollId);
+              }}
+            >
+              <Text style={[styles.scopeText, viewScope === "commit" && styles.scopeTextActive]}>
+                按 Commit{commits.length > 0 ? ` (${String(commits.length)})` : ""}
+              </Text>
+            </Pressable>
+          </View>
+
           <View style={styles.dirBadge}>
             <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
-            <Text style={styles.dirText}>{section.git?.worktree ?? section.directory}</Text>
+            <Text style={styles.dirText}>
+              {gitOverride?.worktree ?? section.git?.worktree ?? section.directory}
+            </Text>
           </View>
-          {section.git?.baseBranch !== undefined || section.git?.branch !== undefined ? (
+          {commitsQuery.data?.baseRef !== undefined || commitsQuery.data?.headRef !== undefined ? (
             <View style={styles.dirBadge}>
               <Icon name="GitBranch" size={12} color={theme.colors.accent} />
               <Text style={styles.dirText}>
-                {section.git.baseBranch !== undefined && section.git.branch !== undefined
-                  ? `${section.git.baseBranch}..${section.git.branch}`
-                  : section.git.branch ?? `vs ${section.git.baseBranch ?? ""}`}
+                {commitsQuery.data.baseRef !== undefined
+                  ? `${commitsQuery.data.baseRef}..${commitsQuery.data.headRef ?? commitsQuery.data.branch ?? "HEAD"}`
+                  : commitsQuery.data.headRef ?? commitsQuery.data.branch ?? "HEAD"}
               </Text>
             </View>
           ) : null}
-          <Text style={styles.sourceText}>{sourceBadgeLabel(section.source)}</Text>
-          {section.files !== undefined && section.files.length > 0 ? (
-            <Text style={styles.sourceText}>· 限定 {String(section.files.length)} 个文件</Text>
+          {viewScope === "all" ? (
+            <Text style={styles.sourceText}>{sourceBadgeLabel(section.source)}</Text>
           ) : null}
-          {diffQuery.data?.resolvedDirectory !== undefined ? (
-            <Text style={styles.sourceText} numberOfLines={1}>
-              · {diffQuery.data.resolvedDirectory}
-            </Text>
-          ) : null}
-          {canAutoWatch ? (
+          {canAutoWatch && viewScope === "all" ? (
             <View style={styles.liveBadge}>
               <View style={styles.liveDot} />
               <Text style={styles.liveText}>自动同步 Diff</Text>
             </View>
           ) : null}
+
+          <View style={{ flex: 1 }} />
+
+          <Pressable
+            accessibilityRole="button"
+            style={styles.commitNavBtn}
+            onPress={() => {
+              if (!editingGitBinding) {
+                const curPath =
+                  gitOverride?.worktree ?? section.git?.worktree ?? section.directory;
+                const curBase = gitOverride?.baseBranch ?? section.git?.baseBranch;
+                const curBranch = gitOverride?.branch ?? section.git?.branch;
+                const refSuffix =
+                  curBase !== undefined && curBranch !== undefined
+                    ? ` @ ${curBase}..${curBranch}`
+                    : curBranch !== undefined
+                      ? ` @ ${curBranch}`
+                      : curBase !== undefined
+                        ? ` @ ${curBase}..HEAD`
+                        : "";
+
+                setGitBindingDraft(`${curPath}${refSuffix}`);
+              }
+
+              setEditingGitBinding((open) => !open);
+            }}
+          >
+            <Text style={styles.sourceText}>
+              {gitOverride !== undefined ? "已绑定分支" : "绑定分支/路径"}
+            </Text>
+          </Pressable>
         </View>
+
+        {editingGitBinding ? (
+          <View style={styles.bindRow}>
+            <TextInput
+              value={gitBindingDraft}
+              onChangeText={setGitBindingDraft}
+              onSubmitEditing={() => {
+                const parsed = parseManualGitTargetInput(gitBindingDraft);
+
+                if (parsed !== null) {
+                  onChangeGitOverride({
+                    worktree: parsed.worktree ?? parsed.directory,
+                    ...(parsed.branch !== undefined ? { branch: parsed.branch } : {}),
+                    ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
+                  });
+                  setEditingGitBinding(false);
+                }
+              }}
+              placeholder="worktree/子仓路径 @ base..branch（例如 worktrees/wt/XiangShan @ origin/master..feat/vl）"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={styles.bindInput}
+            />
+            <Pressable
+              accessibilityRole="button"
+              style={styles.bindSaveBtn}
+              onPress={() => {
+                const parsed = parseManualGitTargetInput(gitBindingDraft);
+
+                if (parsed !== null) {
+                  onChangeGitOverride({
+                    worktree: parsed.worktree ?? parsed.directory,
+                    ...(parsed.branch !== undefined ? { branch: parsed.branch } : {}),
+                    ...(parsed.baseBranch !== undefined ? { baseBranch: parsed.baseBranch } : {}),
+                  });
+                  setEditingGitBinding(false);
+                }
+              }}
+            >
+              <Text style={styles.bindSaveText}>确定</Text>
+            </Pressable>
+            {gitOverride !== undefined ? (
+              <Pressable
+                accessibilityRole="button"
+                style={styles.commitNavBtn}
+                onPress={() => {
+                  onChangeGitOverride(null);
+                  setEditingGitBinding(false);
+                }}
+              >
+                <Text style={styles.sourceText}>清除</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
 
         {diffQuery.isPending && diffQuery.data === undefined ? (
           <Loading />
@@ -1941,7 +2389,76 @@ export function SectionDiffView({
             contentContainerStyle={styles.scrollContent}
           >
             <ScrollContainerIdContext value={mainScrollId}>
-            {section.summary !== undefined && section.summary.trim().length > 0 ? (
+            {viewScope === "commit" ? (
+              activeCommit !== undefined ? (
+                <View style={styles.commitBanner}>
+                  <Text style={styles.guideStep}>
+                    #{String(activeCommitIndex + 1)}/{String(commits.length)}
+                  </Text>
+                  <View style={styles.commitHashPill}>
+                    <Text style={styles.commitHashText}>{activeCommit.short}</Text>
+                  </View>
+                  <Text style={styles.commitSubjectText} numberOfLines={2}>
+                    {activeCommit.subject}
+                  </Text>
+                  {activeCommitIndex > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.commitNavBtn}
+                      onPress={() => {
+                        const prev = commits[activeCommitIndex - 1];
+
+                        if (prev !== undefined) {
+                          setSelectedCommitHash(prev.hash);
+                          setCommitFileFilter(null);
+                          scrollToTop(mainScrollId);
+                        }
+                      }}
+                    >
+                      <Text style={styles.sourceText}>上一条</Text>
+                    </Pressable>
+                  ) : null}
+                  {activeCommitIndex >= 0 && activeCommitIndex < commits.length - 1 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.commitNavBtn}
+                      onPress={() => {
+                        const next = commits[activeCommitIndex + 1];
+
+                        if (next !== undefined) {
+                          setSelectedCommitHash(next.hash);
+                          setCommitFileFilter(null);
+                          scrollToTop(mainScrollId);
+                        }
+                      }}
+                    >
+                      <Text style={styles.sourceText}>下一条</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.commitNavBtn}
+                    onPress={() => {
+                      setViewScope("all");
+                      scrollToTop(mainScrollId);
+                    }}
+                  >
+                    <Text style={[styles.sourceText, { color: theme.colors.accent }]}>
+                      返回全部改动与 AI 解释
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <View style={styles.summaryBox}>
+                  <Text style={styles.sourceText}>
+                    {commitsQuery.isPending
+                      ? "正在读取分支提交列表…"
+                      : commitsQuery.data?.error ??
+                        "该分支相对基准分支暂无新增 Commit（若该评审基于 worktree，可点右上角「绑定分支/路径」填入 worktree @ base..branch）。"}
+                  </Text>
+                </View>
+              )
+            ) : section.summary !== undefined && section.summary.trim().length > 0 ? (
               <View style={styles.summaryBox}>
                 <Markdown>{section.summary}</Markdown>
               </View>
@@ -1959,17 +2476,18 @@ export function SectionDiffView({
               </View>
             ) : null}
 
-            {displayedFiles.length === 0 ? (
+            {viewScope === "commit" && activeCommit === undefined ? null : displayedFiles.length ===
+              0 ? (
               <Text style={styles.emptyText}>该子目录在所选范围内暂无代码改动。</Text>
             ) : (
               displayedFiles.map((file) => (
                 <FileCard
                   key={file.path}
                   file={file}
-                  annotations={annotationsByFile.get(file.path) ?? []}
-                  lineComments={commentsByFile.get(file.path) ?? []}
+                  annotations={viewScope === "commit" ? [] : annotationsByFile.get(file.path) ?? []}
+                  lineComments={viewScope === "commit" ? [] : commentsByFile.get(file.path) ?? []}
                   sideBySide={sideBySide}
-                  showBeside={showBeside}
+                  showBeside={viewScope === "commit" ? false : showBeside}
                   rightRailWidth={rightRailWidth}
                   activeAnnotationId={activeAnnotationId}
                   onSelectAnnotation={onSelectAnnotation}

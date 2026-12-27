@@ -59,7 +59,7 @@ const publishTool = defineAgentTool({
       .min(1)
       .describe(
         "Subdirectories or change scopes to inspect separately. Use relative directory paths from the workspace root (e.g. 'XiangShan', 'difftest', '.'). " +
-          "When changes live in a git worktree or local branch, also set `git: { worktree?, branch?, baseBranch? }` (e.g. `{ worktree: 'worktrees/my-wt/XiangShan', branch: 'feat/x', baseBranch: 'origin/master' }`) so both the diff viewer and the Local Git tab jump directly to that exact worktree and branch comparison without scanning unrelated worktrees.",
+          "When changes live in a git worktree or local branch, also set `git: { worktree?, branch?, baseBranch? }` (e.g. `{ worktree: 'worktrees/my-wt/XiangShan', branch: 'feat/x', baseBranch: 'origin/master' }`) so Code Review can list and inspect each commit on your feature branch directly inside that section (without scanning unrelated worktrees or untracked files).",
       ),
     annotations: z
       .array(annotationInputSchema)
@@ -200,7 +200,7 @@ const baseReviewInstruction =
   "When the user asks you to explain, present, or review code modifications (especially across multiple subdirectories or git worktrees), " +
   "call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
   "(2) one `section` per modified subdirectory, setting `directory`, `source` (`working`, `staged`, `unstaged`, `commit`, `range`, or `patch`), " +
-  "and whenever working in a git worktree or local branch, explicitly populating `git: { worktree, branch, baseBranch }` (relative to workspace root or absolute path) so the user can jump straight to that exact worktree & branch comparison in the Local Git tab with zero directory scanning; " +
+  "and whenever working in a git worktree or local branch, explicitly populating `git: { worktree, branch, baseBranch }` (relative to workspace root or absolute path) so the user can step through individual commits on that branch (`baseBranch..branch`) directly inside the Code Review section with zero directory scanning; " +
   "and (3) concise line-anchored `annotations` explaining the why/how. " +
   "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `globalReply`, and/or updated `summary`/annotations). " +
   "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";

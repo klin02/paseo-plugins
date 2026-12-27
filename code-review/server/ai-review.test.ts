@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   discoverWorkspaceGitRepos,
+  listAiReviewSectionCommits,
   parseRawUnifiedPatch,
   readAiReviewSectionDiff,
 } from "./ai-review-diff";
@@ -232,6 +233,47 @@ describe("discoverWorkspaceGitRepos", () => {
     });
 
     expect(scanned.repos.map((r) => r.relativePath)).toEqual(["XiangShan"]);
+
+    // 3. Per-section commit listing returns ONLY the feature branch's commits (ignoring base commits & untracked files)
+    writeFileSync(join(wtActive, "untracked-noise.log"), "ignore me\n");
+    writeFileSync(join(wtActive, "second.scala"), "object Second\n");
+    execFileSync("git", ["add", "second.scala"], { cwd: wtActive });
+    execFileSync("git", ["commit", "-q", "-m", "second layer commit"], { cwd: wtActive });
+
+    const section = {
+      id: "xs",
+      label: "XiangShan#7260",
+      directory: "XiangShan",
+      source: { kind: "patch" as const, patch: "" },
+      git: {
+        worktree: "worktrees/active-layer",
+        branch: "feat/layers",
+        baseBranch,
+      },
+    };
+    const listed = await listAiReviewSectionCommits({
+      workspaceDirectory: parent,
+      section,
+    });
+
+    expect(listed.error).toBeUndefined();
+    expect(listed.baseRef).toBe(baseBranch);
+    expect(listed.headRef).toBe("feat/layers");
+    expect(listed.commits.map((c) => c.subject)).toEqual([
+      "layer change",
+      "second layer commit",
+    ]);
+
+    // Reading a single commit diff reads only that commit's tracked changes (never untracked-noise.log).
+    const secondCommitHash = listed.commits[1]?.hash;
+    const singleCommitDiff = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section,
+      commitHash: secondCommitHash,
+    });
+
+    expect(singleCommitDiff.error).toBeUndefined();
+    expect(singleCommitDiff.files.map((f) => f.path)).toEqual(["second.scala"]);
   });
 });
 

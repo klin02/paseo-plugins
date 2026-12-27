@@ -138,10 +138,39 @@ export const aiReviewSectionDiffRpc = defineRpc({
     workspaceDirectory: z.string().min(1),
     section: reviewSectionSchema,
     hideWhitespace,
+    commitHash: z.string().min(1).optional(),
+    gitOverride: sectionGitTargetSchema.optional(),
   }),
   output: z.object({
     resolvedDirectory: z.string(),
     files: z.array(sectionFileDiffSchema),
+    error: z.string().optional(),
+  }),
+});
+
+export const sectionCommitSchema = z.object({
+  hash: z.string(),
+  short: z.string(),
+  subject: z.string(),
+  author: z.string(),
+  authoredAt: z.number().int(),
+});
+
+export type SectionCommit = z.infer<typeof sectionCommitSchema>;
+
+export const aiReviewSectionCommitsRpc = defineRpc({
+  name: "ai-review.section-commits",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    section: reviewSectionSchema,
+    gitOverride: sectionGitTargetSchema.optional(),
+  }),
+  output: z.object({
+    resolvedDirectory: z.string(),
+    branch: z.string().optional(),
+    baseRef: z.string().optional(),
+    headRef: z.string().optional(),
+    commits: z.array(sectionCommitSchema),
     error: z.string().optional(),
   }),
 });

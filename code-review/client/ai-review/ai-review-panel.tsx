@@ -22,7 +22,7 @@ import {
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
-  type GitRepoTargetInput,
+  type SectionGitTarget,
   type ThreadReply,
 } from "../../shared/ai-review";
 import {
@@ -44,7 +44,6 @@ import {
   draftItemsOf,
   formatLineRange,
   formatReviewFeedbackPrompt,
-  gitTargetsFromReview,
   isReviewQueueMessageFor,
   sectionSummaryCounts,
   shouldSendOnKey,
@@ -67,10 +66,6 @@ export interface AiReviewPanelProps {
   hideWhitespace: boolean;
   busySendBehavior: BusySendBehavior;
   delegationConfig: VerificationDelegationConfig;
-  onSwitchToLocalGit: (context?: {
-    targets: GitRepoTargetInput[];
-    preferredIndex?: number | undefined;
-  }) => void;
   theme: PluginTheme;
 }
 
@@ -83,6 +78,10 @@ interface PersistedDraftBundle {
 
 function draftStorageKey(workspaceId: string, reviewId: string): string {
   return `code-review:drafts:v1:${workspaceId}:${reviewId}`;
+}
+
+function sectionGitStorageKey(workspaceId: string, reviewId: string): string {
+  return `code-review:section-git:v1:${workspaceId}:${reviewId}`;
 }
 
 function GlobalThreadList({
@@ -513,7 +512,6 @@ export function AiReviewPanel({
   hideWhitespace,
   busySendBehavior,
   delegationConfig,
-  onSwitchToLocalGit,
   theme,
 }: AiReviewPanelProps): ReactElement {
   const fonts = useContext(FontSizesContext);
@@ -550,6 +548,9 @@ export function AiReviewPanel({
   // Client-side draft map mirrored to client storage per review: zero RPC churn/flicker while
   // typing, and survives plugin reloads, updates, and tab switches without losing input.
   const [draftOverrides, setDraftOverrides] = useState<Readonly<Record<string, string>>>({});
+  const [sectionGitOverrides, setSectionGitOverrides] = useState<
+    Readonly<Record<string, SectionGitTarget>>
+  >({});
   const [savingDraftIds, setSavingDraftIds] = useState<ReadonlySet<string>>(() => new Set());
   const draftOverridesRef = useRef<Readonly<Record<string, string>>>({});
   const hydratedReviewIdRef = useRef<string | null>(null);
@@ -645,7 +646,39 @@ export function AiReviewPanel({
     hydratedReviewIdRef.current = activeReviewId;
     setDraftOverrides(nextOverrides);
     setGlobalNote(typeof stored?.globalNote === "string" ? stored.globalNote : "");
+    const storedGit = readStorageJson<Record<string, SectionGitTarget>>(
+      sectionGitStorageKey(workspaceId, activeReviewId),
+    );
+    setSectionGitOverrides(
+      storedGit !== null && typeof storedGit === "object" ? storedGit : {},
+    );
   }, [workspaceId, activeReviewId]);
+
+  const handleChangeSectionGitOverride = useCallback(
+    (sectionId: string, nextTarget: SectionGitTarget | null) => {
+      if (activeReviewId === null) {
+        return;
+      }
+
+      setSectionGitOverrides((curr) => {
+        const next = { ...curr };
+
+        if (nextTarget === null) {
+          delete next[sectionId];
+        } else {
+          next[sectionId] = nextTarget;
+        }
+
+        writeStorageJson(
+          sectionGitStorageKey(workspaceId, activeReviewId),
+          Object.keys(next).length > 0 ? next : null,
+        );
+
+        return next;
+      });
+    },
+    [workspaceId, activeReviewId],
+  );
 
   // Persist unsent drafts synchronously to client storage without touching the server or diff view.
   useEffect(() => {
@@ -1666,33 +1699,9 @@ export function AiReviewPanel({
       />
 
       <View style={styles.topBar}>
-        <View style={styles.modeSwitch}>
-          <Pressable accessibilityRole="button" style={[styles.modeBtn, styles.modeBtnActive]}>
-            <Text style={[styles.modeText, styles.modeTextActive]}>AI 解释评审</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            style={styles.modeBtn}
-            onPress={() => {
-              const targets = gitTargetsFromReview(activeReview);
-              const preferredIndex =
-                activeReview !== undefined && activeSection !== undefined
-                  ? activeReview.sections.findIndex((s) => s.id === activeSection.id)
-                  : undefined;
-
-              onSwitchToLocalGit({
-                targets,
-                preferredIndex:
-                  preferredIndex !== undefined && preferredIndex >= 0 ? preferredIndex : undefined,
-              });
-            }}
-          >
-            <Text style={styles.modeText}>本地 Git</Text>
-          </Pressable>
-        </View>
-
         {activeReview !== undefined ? (
           <>
+            <Icon name="GitCompareArrows" size={15} color={theme.colors.accent} />
             <Text style={styles.reviewTitle} numberOfLines={1}>
               {activeReview.title}
             </Text>
@@ -1704,7 +1713,12 @@ export function AiReviewPanel({
               </View>
             ) : null}
           </>
-        ) : null}
+        ) : (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="GitCompareArrows" size={15} color={theme.colors.accent} />
+            <Text style={styles.reviewTitle}>Code Review</Text>
+          </View>
+        )}
 
         <View style={styles.spacer} />
 
@@ -1835,18 +1849,6 @@ export function AiReviewPanel({
               <Text style={styles.codeHintText}>
                 示例指令：「把刚才改动的几个子目录整理到 Code Review 面板里，按子目录分开，并给关键改动写上解释。」
               </Text>
-            </View>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Pressable
-                accessibilityRole="button"
-                style={styles.toolBtn}
-                onPress={() => {
-                  onSwitchToLocalGit();
-                }}
-              >
-                <Icon name="GitCompare" size={14} color={theme.colors.foreground} />
-                <Text style={styles.toolBtnText}>先看当前目录本地 Git 改动</Text>
-              </Pressable>
             </View>
           </View>
         </View>
@@ -2071,6 +2073,10 @@ export function AiReviewPanel({
                 workspaceDirectory={workspaceDirectory}
                 review={activeReview}
                 section={activeSection}
+                gitOverride={sectionGitOverrides[activeSection.id]}
+                onChangeGitOverride={(nextTarget) => {
+                  handleChangeSectionGitOverride(activeSection.id, nextTarget);
+                }}
                 hideWhitespace={hideWhitespace}
                 diffMode={diffMode}
                 explanationPlacement={explanationPlacement}
