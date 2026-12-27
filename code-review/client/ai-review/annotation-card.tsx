@@ -47,28 +47,28 @@ export const ActiveReplyContext = createContext<ActiveReplyState>({
   onActivateReply: () => {},
 });
 
-function useEnsureBoxInView(boxId: string): () => void {
+function useEnsureBoxInView(boxId: string): { ensure: () => void; cancel: () => void } {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-      }
-    },
-    [],
-  );
-
-  return useCallback(() => {
+  const cancel = useCallback(() => {
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const ensure = useCallback(() => {
+    cancel();
 
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
       scrollElementIntoContainer(boxId);
     }, 16);
-  }, [boxId]);
+  }, [boxId, cancel]);
+
+  return useMemo(() => ({ ensure, cancel }), [ensure, cancel]);
 }
 
 export interface AnnotationCardProps {
@@ -201,6 +201,7 @@ export function AnnotationCard({
   const replyInputId = useId();
   const composerBoxId = useId();
   const inputRef = useRef<NativeTextInput>(null);
+  const isFocusedRef = useRef(false);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cardAnchorId =
     scrollContainerId !== null ? `${scrollContainerId}__ann:${annotation.id}` : undefined;
@@ -222,6 +223,12 @@ export function AnnotationCard({
     },
     [],
   );
+
+  useEffect(() => {
+    if (!isSticky) {
+      ensureComposerInView.cancel();
+    }
+  }, [isSticky, ensureComposerInView]);
 
   useStuckAtBottom(composerBoxId, isSticky ? 8 : undefined);
 
@@ -523,6 +530,8 @@ export function AnnotationCard({
       blurTimerRef.current = null;
     }
 
+    isFocusedRef.current = false;
+    ensureComposerInView.cancel();
     inputRef.current?.blur();
     setFocused(false);
 
@@ -702,17 +711,21 @@ export function AnnotationCard({
                     blurTimerRef.current = null;
                   }
 
+                  isFocusedRef.current = true;
                   setFocused(true);
                   onSelect();
                   onActivateReply(annotation.id);
-                  ensureComposerInView();
+                  ensureComposerInView.ensure();
                 }}
                 onContentSizeChange={() => {
-                  if (focused) {
-                    ensureComposerInView();
+                  if (isFocusedRef.current && isSticky) {
+                    ensureComposerInView.ensure();
                   }
                 }}
                 onBlur={() => {
+                  isFocusedRef.current = false;
+                  ensureComposerInView.cancel();
+
                   if (blurTimerRef.current !== null) {
                     clearTimeout(blurTimerRef.current);
                   }
@@ -930,15 +943,16 @@ export function LineCommentCard({
               onChangeText={setText}
               onFocus={() => {
                 setEditFocused(true);
-                ensureEditInView();
+                ensureEditInView.ensure();
               }}
               onContentSizeChange={() => {
                 if (editFocused) {
-                  ensureEditInView();
+                  ensureEditInView.ensure();
                 }
               }}
               onBlur={() => {
                 setEditFocused(false);
+                ensureEditInView.cancel();
               }}
               style={styles.input}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -1007,7 +1021,7 @@ export function InlineLineCommentComposer({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    ensureInlineInView();
+    ensureInlineInView.ensure();
   }, [ensureInlineInView]);
 
   useKeys(inlineInputId, (event) => {
@@ -1099,15 +1113,16 @@ export function InlineLineCommentComposer({
           onChangeText={setBody}
           onFocus={() => {
             setInlineFocused(true);
-            ensureInlineInView();
+            ensureInlineInView.ensure();
           }}
           onContentSizeChange={() => {
             if (inlineFocused) {
-              ensureInlineInView();
+              ensureInlineInView.ensure();
             }
           }}
           onBlur={() => {
             setInlineFocused(false);
+            ensureInlineInView.cancel();
           }}
           style={styles.input}
           placeholder={

@@ -35,7 +35,11 @@ import { Separator } from "../separator";
 import { rowKey, rowsOf, sides } from "../side-by-side";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
-import { scrollElementToTopInContainer } from "../web";
+import {
+  scrollElementToTopInContainer,
+  scrollToTop,
+  stopScrollAnchoring,
+} from "../web";
 import { useWindowFocus } from "../window-events";
 import {
   ActiveReplyContext,
@@ -1208,9 +1212,13 @@ export function SectionDiffView({
     }
   });
 
+  useEffect(() => {
+    stopScrollAnchoring(mainScrollId);
+  }, [mainScrollId, diffQuery.data]);
+
   const tryScrollToAnchor = useCallback(
     (target: { key: string; path: string }): boolean => {
-      if (scrollElementToTopInContainer(`${mainScrollId}__${target.key}`, 16)) {
+      if (scrollElementToTopInContainer(`${mainScrollId}__${target.key}`, 16, mainScrollId)) {
         return true;
       }
 
@@ -1223,7 +1231,7 @@ export function SectionDiffView({
 
       const y = fileY + anchor.yInFile;
 
-      mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true });
+      mainScrollRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: false });
 
       return true;
     },
@@ -1278,10 +1286,16 @@ export function SectionDiffView({
         setPendingScroll(null);
       }
     }, 120);
+    const t3 = setTimeout(() => {
+      if (tryScrollToAnchor(pendingScroll)) {
+        setPendingScroll(null);
+      }
+    }, 300);
 
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);
+      clearTimeout(t3);
     };
   }, [pendingScroll, selectedFile, diffQuery.data, tryScrollToAnchor]);
 
@@ -1733,6 +1747,7 @@ export function SectionDiffView({
                       onPress={() => {
                         onClearFileDiffUnread(section.id, file.path);
                         onSelectFile(file.path);
+                        scrollToTop(mainScrollId);
                       }}
                     >
                       <View style={{ flex: 1, minWidth: 0 }}>

@@ -45,7 +45,6 @@ interface PageElement {
     block: "center" | "start" | "nearest";
     behavior?: "smooth" | "auto";
   }) => void;
-  scrollTo?: (options: { top: number; behavior?: "smooth" | "auto" }) => void;
 }
 
 interface PageStyleElement {
@@ -207,7 +206,10 @@ export function scrollIntoView(id: string): void {
   }
 }
 
-function findScrollableAncestor(element: PageElement): PageElement | null {
+function findScrollableAncestor(
+  element: PageElement,
+  stopAt?: PageElement | null,
+): PageElement | null {
   let current = element.parentElement;
 
   while (current !== null && current !== document.body) {
@@ -218,15 +220,34 @@ function findScrollableAncestor(element: PageElement): PageElement | null {
       return current;
     }
 
+    if (stopAt !== null && stopAt !== undefined && current === stopAt) {
+      return null;
+    }
+
     current = current.parentElement;
   }
 
   return null;
 }
 
-// Scrolls the nearest scrollable ancestor smoothly so `target` sits `topOffset` px below its top
-// edge. Returns true when `target` is in the DOM and a scroll was dispatched.
-export function scrollElementToTopInContainer(target: string, topOffset = 16): boolean {
+// React Native Web attaches an own `scrollTo({ x, y, animated })` method onto `<ScrollView>` DOM
+// nodes, shadowing `Element.prototype.scrollTo({ top, behavior })` and resetting `scrollTop` to 0
+// when passed `{ top }`. Assigning `scrollTop` directly works uniformly on RNW and plain DOM nodes.
+function setContainerScrollTop(scroller: PageElement, delta: number): void {
+  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const nextScrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + delta));
+
+  scroller.scrollTop = nextScrollTop;
+}
+
+// Scrolls the nearest scrollable ancestor so `target` sits `topOffset` px below its top edge.
+// When `boundaryContainerId` is given and already contains `target` without overflowing, returns
+// true without scrolling outer host containers.
+export function scrollElementToTopInContainer(
+  target: string,
+  topOffset = 16,
+  boundaryContainerId?: string,
+): boolean {
   if (Platform.OS !== "web") {
     return false;
   }
@@ -237,30 +258,32 @@ export function scrollElementToTopInContainer(target: string, topOffset = 16): b
     return false;
   }
 
-  const scroller = findScrollableAncestor(element);
+  const boundary =
+    boundaryContainerId !== undefined
+      ? document.querySelector(`#${CSS.escape(boundaryContainerId)}`)
+      : null;
+  const scroller = findScrollableAncestor(element, boundary);
 
   if (scroller === null) {
-    element.scrollIntoView({ block: "start", behavior: "smooth" });
+    if (boundary !== null) {
+      return true;
+    }
+
+    element.scrollIntoView({ block: "start" });
 
     return true;
   }
 
   const delta =
     element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - topOffset;
-  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const nextScrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + delta));
 
-  if (typeof scroller.scrollTo === "function") {
-    scroller.scrollTo({ top: nextScrollTop, behavior: "smooth" });
-  } else {
-    scroller.scrollTop = nextScrollTop;
-  }
+  setContainerScrollTop(scroller, delta);
 
   return true;
 }
 
-// Scrolls the nearest scrollable ancestor smoothly only when `target` is clipped or too close to
-// its top/bottom edge, leaving breathing room so a focused reply composer stays inside the page.
+// Scrolls the nearest scrollable ancestor only when `target` is clipped or too close to its
+// top/bottom edge, leaving breathing room so a focused reply composer stays inside the page.
 export function scrollElementIntoContainer(
   target: string,
   topMargin = 24,
@@ -316,14 +339,7 @@ export function scrollElementIntoContainer(
     return;
   }
 
-  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const nextScrollTop = Math.max(0, Math.min(maxScrollTop, scroller.scrollTop + delta));
-
-  if (typeof scroller.scrollTo === "function") {
-    scroller.scrollTo({ top: nextScrollTop, behavior: "smooth" });
-  } else {
-    scroller.scrollTop = nextScrollTop;
-  }
+  setContainerScrollTop(scroller, delta);
 }
 
 export function readStorageJson<T>(key: string): T | null {
