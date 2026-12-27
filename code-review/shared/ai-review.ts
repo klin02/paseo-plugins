@@ -1,0 +1,221 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+import { diff, hideWhitespace } from "./diff";
+
+const positiveLine = z.int().positive();
+
+export const diffSourceSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("working") }),
+  z.object({ kind: z.literal("staged") }),
+  z.object({ kind: z.literal("unstaged") }),
+  z.object({ kind: z.literal("commit"), commit: z.string().min(1) }),
+  z.object({
+    kind: z.literal("range"),
+    from: z.string().min(1),
+    to: z.string().min(1).optional(),
+  }),
+  z.object({ kind: z.literal("patch"), patch: z.string() }),
+]);
+
+export type DiffSource = z.infer<typeof diffSourceSchema>;
+
+export const reviewSectionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  directory: z.string().min(1),
+  source: diffSourceSchema,
+  files: z.array(z.string().min(1)).optional(),
+  summary: z.string().optional(),
+});
+
+export type ReviewSection = z.infer<typeof reviewSectionSchema>;
+
+export const annotationCategorySchema = z.enum([
+  "explanation",
+  "design",
+  "risk",
+  "question",
+  "todo",
+]);
+
+export type AnnotationCategory = z.infer<typeof annotationCategorySchema>;
+
+export const threadReplySchema = z.object({
+  id: z.string().min(1),
+  author: z.enum(["user", "agent"]),
+  body: z.string().min(1),
+  createdAt: z.int(),
+  status: z.enum(["draft", "sent"]),
+});
+
+export type ThreadReply = z.infer<typeof threadReplySchema>;
+
+export const reviewAnnotationSchema = z.object({
+  id: z.string().min(1),
+  sectionId: z.string().min(1),
+  path: z.string().min(1),
+  side: z.enum(["new", "old"]),
+  startLine: positiveLine.optional(),
+  endLine: positiveLine.optional(),
+  title: z.string().optional(),
+  body: z.string().min(1),
+  category: annotationCategorySchema,
+  order: z.int().positive().optional(),
+  resolved: z.boolean(),
+  createdAt: z.int(),
+  updatedAt: z.int(),
+  replies: z.array(threadReplySchema),
+});
+
+export type ReviewAnnotation = z.infer<typeof reviewAnnotationSchema>;
+
+export const lineCommentSchema = z.object({
+  id: z.string().min(1),
+  sectionId: z.string().min(1),
+  path: z.string().min(1),
+  side: z.enum(["new", "old"]),
+  startLine: positiveLine,
+  endLine: positiveLine,
+  body: z.string().min(1),
+  createdAt: z.int(),
+  status: z.enum(["draft", "sent"]),
+});
+
+export type LineComment = z.infer<typeof lineCommentSchema>;
+
+export const aiReviewDocumentSchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string().min(1),
+  sourceAgentId: z.string().nullable(),
+  sourceAgentTitle: z.string().nullable(),
+  title: z.string().min(1),
+  summary: z.string(),
+  sections: z.array(reviewSectionSchema),
+  annotations: z.array(reviewAnnotationSchema),
+  lineComments: z.array(lineCommentSchema),
+  generalReplies: z.array(threadReplySchema),
+  createdAt: z.int(),
+  updatedAt: z.int(),
+});
+
+export type AiReviewDocument = z.infer<typeof aiReviewDocumentSchema>;
+
+export const sectionFileDiffSchema = z.union([
+  diff.extend({ path: z.string() }),
+  z.object({ path: z.string(), error: z.string() }),
+]);
+
+export type SectionFileDiff = z.infer<typeof sectionFileDiffSchema>;
+
+export const aiReviewListRpc = defineRpc({
+  name: "ai-review.list",
+  input: z.object({ workspaceId: z.string().min(1) }),
+  output: z.object({ reviews: z.array(aiReviewDocumentSchema) }),
+});
+
+export const aiReviewWatchRpc = defineSubscription({
+  name: "ai-review.watch",
+  input: z.object({ workspaceId: z.string().min(1) }),
+  event: z.object({
+    version: z.int().nonnegative(),
+    reviews: z.array(aiReviewDocumentSchema),
+  }),
+});
+
+export const aiReviewSectionDiffRpc = defineRpc({
+  name: "ai-review.section-diff",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    section: reviewSectionSchema,
+    hideWhitespace,
+  }),
+  output: z.object({
+    resolvedDirectory: z.string(),
+    files: z.array(sectionFileDiffSchema),
+    error: z.string().optional(),
+  }),
+});
+
+export const aiReviewReplyActionSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("set-annotation-draft"),
+    annotationId: z.string().min(1),
+    body: z.string(),
+  }),
+  z.object({
+    kind: z.literal("add-annotation-reply"),
+    annotationId: z.string().min(1),
+    body: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("edit-annotation-reply"),
+    annotationId: z.string().min(1),
+    replyId: z.string().min(1),
+    body: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("delete-annotation-reply"),
+    annotationId: z.string().min(1),
+    replyId: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("toggle-resolved"),
+    annotationId: z.string().min(1),
+    resolved: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("add-line-comment"),
+    sectionId: z.string().min(1),
+    path: z.string().min(1),
+    side: z.enum(["new", "old"]),
+    startLine: positiveLine,
+    endLine: positiveLine,
+    body: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("edit-line-comment"),
+    commentId: z.string().min(1),
+    body: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("delete-line-comment"),
+    commentId: z.string().min(1),
+  }),
+]);
+
+export type AiReviewReplyAction = z.infer<typeof aiReviewReplyActionSchema>;
+
+export const aiReviewReplyRpc = defineRpc({
+  name: "ai-review.reply",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    reviewId: z.string().min(1),
+    action: aiReviewReplyActionSchema,
+  }),
+  output: z.object({
+    review: aiReviewDocumentSchema,
+    createdId: z.string().optional(),
+  }),
+});
+
+export const aiReviewMarkSentRpc = defineRpc({
+  name: "ai-review.mark-sent",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    reviewId: z.string().min(1),
+    replyIds: z.array(z.string().min(1)),
+    commentIds: z.array(z.string().min(1)),
+    generalMessage: z.string().optional(),
+  }),
+  output: z.object({ review: aiReviewDocumentSchema }),
+});
+
+export const aiReviewDeleteRpc = defineRpc({
+  name: "ai-review.delete",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    reviewId: z.string().min(1),
+  }),
+  output: z.object({ deleted: z.boolean() }),
+});

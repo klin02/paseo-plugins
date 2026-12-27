@@ -1,0 +1,18 @@
+{
+  "id": "code-review",
+  "name": "Code Review",
+  "icon": "assets/icon.png",
+  "description": "Local code review with AI explanations across subdirectories, built on Better Diff.",
+  "requirements": {
+    "paseo": ">=0.20.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--workspaces=false"
+    ]
+  ]
+}

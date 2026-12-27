@@ -1,0 +1,989 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
+import type { ReactElement } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, TextInput, View, processColor } from "react-native";
+
+import type { LineComment, ReviewAnnotation, ThreadReply } from "../../shared/ai-review";
+import type { EnterBehavior } from "../../shared/settings";
+import { FontSizesContext } from "../fonts";
+import { useKeys } from "../keyboard";
+import { tintOf } from "../tints";
+import {
+  categoryMeta,
+  formatLineRange,
+  shouldSendOnKey,
+  splitThreadReplies,
+} from "./review-helpers";
+
+export const EnterBehaviorContext = createContext<EnterBehavior>("send");
+
+export interface AnnotationCardProps {
+  annotation: ReviewAnnotation;
+  highlighted: boolean;
+  hasUnreadUpdate: boolean;
+  hasNewAgentReply: boolean;
+  draftText: string;
+  savingDraft: boolean;
+  sending: boolean;
+  onSelect: () => void;
+  onToggleResolved: (resolved: boolean) => void;
+  onChangeDraftText: (text: string) => void;
+  onSendImmediateReply: () => Promise<void>;
+  onDeleteReply: (replyId: string) => Promise<void>;
+  theme: PluginTheme;
+}
+
+function toneColor(
+  theme: PluginTheme,
+  tone: "accent" | "success" | "warning" | "danger" | "muted",
+): string {
+  switch (tone) {
+    case "accent":
+      return theme.colors.accent;
+    case "success":
+      return theme.colors.statusSuccess;
+    case "warning":
+      return theme.colors.statusWarning;
+    case "danger":
+      return theme.colors.statusDanger;
+    case "muted":
+      return theme.colors.foregroundMuted;
+  }
+}
+
+function HistoryReplyRow({
+  reply,
+  sending,
+  onDelete,
+  theme,
+}: {
+  reply: ThreadReply;
+  sending: boolean;
+  onDelete: () => Promise<void>;
+  theme: PluginTheme;
+}): ReactElement {
+  const fonts = useContext(FontSizesContext);
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        row: {
+          gap: 4,
+          padding: 8,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor:
+            reply.author === "agent"
+              ? (tintOf(processColor(theme.colors.accent), 0.35) ?? theme.colors.border)
+              : theme.colors.border,
+          backgroundColor:
+            reply.author === "agent"
+              ? (tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface0)
+              : theme.colors.surface0,
+        },
+        head: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        },
+        author: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: reply.author === "agent" ? theme.colors.accent : theme.colors.foreground,
+        },
+        badge: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        actionText: { fontSize: fonts.small, color: theme.colors.foregroundMuted },
+      }),
+    [theme, fonts, reply.author],
+  );
+
+  return (
+    <View style={styles.row}>
+      <View style={styles.head}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={styles.author}>{reply.author === "agent" ? "AI 回复" : "你"}</Text>
+          {reply.author === "user" ? <Text style={styles.badge}>· 已发回原对话</Text> : null}
+        </View>
+        {reply.author === "user" ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={sending}
+            onPress={() => {
+              void onDelete();
+            }}
+          >
+            <Text style={styles.actionText}>删除</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      <Markdown>{reply.body}</Markdown>
+    </View>
+  );
+}
+
+export function AnnotationCard({
+  annotation,
+  highlighted,
+  hasUnreadUpdate,
+  hasNewAgentReply,
+  draftText,
+  savingDraft,
+  sending,
+  onSelect,
+  onToggleResolved,
+  onChangeDraftText,
+  onSendImmediateReply,
+  onDeleteReply,
+  theme,
+}: AnnotationCardProps): ReactElement {
+  const fonts = useContext(FontSizesContext);
+  const enterBehavior = useContext(EnterBehaviorContext);
+  const replyInputId = useId();
+  const [focused, setFocused] = useState(false);
+  const [showEarlierReplies, setShowEarlierReplies] = useState(false);
+  const [collapsed, setCollapsed] = useState(
+    annotation.resolved && !hasUnreadUpdate && draftText.trim().length === 0,
+  );
+  const prevResolvedRef = useRef(annotation.resolved);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (hasUnreadUpdate) {
+      setCollapsed(false);
+    }
+  }, [hasUnreadUpdate]);
+
+  useEffect(() => {
+    const wasResolved = prevResolvedRef.current;
+
+    prevResolvedRef.current = annotation.resolved;
+
+    if (wasResolved === annotation.resolved) {
+      return;
+    }
+
+    if (annotation.resolved) {
+      if (!hasUnreadUpdate && draftText.trim().length === 0) {
+        setCollapsed(true);
+      }
+    } else {
+      setCollapsed(false);
+    }
+  }, [annotation.resolved, hasUnreadUpdate, draftText]);
+
+  const meta = categoryMeta(annotation.category);
+  const accent = toneColor(theme, meta.tone);
+  const rangeText = formatLineRange(annotation.startLine, annotation.endLine, annotation.side);
+  const collapsedPreview = useMemo(() => {
+    if (annotation.title !== undefined && annotation.title.trim().length > 0) {
+      return annotation.title.trim();
+    }
+
+    const firstLine = annotation.body
+      .split("\n")
+      .map((line) => line.replace(/^#+\s*/u, "").trim())
+      .find((line) => line.length > 0);
+
+    return firstLine ?? "";
+  }, [annotation.title, annotation.body]);
+  const historyReplies = useMemo(
+    () => annotation.replies.filter((rep) => !(rep.author === "user" && rep.status === "draft")),
+    [annotation.replies],
+  );
+  const { earlier: earlierReplies, visible: visibleReplies } = useMemo(
+    () => splitThreadReplies(historyReplies),
+    [historyReplies],
+  );
+  const hasDraft = draftText.trim().length > 0;
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        card: {
+          gap: collapsed ? 0 : 8,
+          paddingHorizontal: 10,
+          paddingVertical: collapsed ? 7 : 10,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderLeftWidth: 3,
+          borderColor: hasUnreadUpdate
+            ? theme.colors.statusSuccess
+            : highlighted
+              ? theme.colors.accent
+              : hasDraft
+                ? (tintOf(processColor(theme.colors.statusWarning), 0.55) ?? theme.colors.border)
+                : theme.colors.border,
+          borderLeftColor: hasUnreadUpdate
+            ? theme.colors.statusSuccess
+            : annotation.resolved
+              ? theme.colors.statusSuccess
+              : accent,
+          backgroundColor: hasUnreadUpdate
+            ? (tintOf(processColor(theme.colors.statusSuccess), 0.06) ?? theme.colors.surface1)
+            : highlighted
+              ? (tintOf(processColor(theme.colors.accent), 0.06) ?? theme.colors.surface1)
+              : theme.colors.surface1,
+          opacity: annotation.resolved && collapsed && !hasUnreadUpdate ? 0.78 : 1,
+        },
+        headerRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        headerMain: {
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: collapsed ? "nowrap" : "wrap",
+          gap: 6,
+        },
+        headerActions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          flexShrink: 0,
+        },
+        collapsedPreview: {
+          flex: 1,
+          minWidth: 0,
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        resolveCheckBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 6,
+          paddingVertical: 2,
+          borderRadius: 4,
+        },
+        checkboxBox: {
+          width: 14,
+          height: 14,
+          borderRadius: 3,
+          borderWidth: 1.5,
+          borderColor: theme.colors.foregroundMuted,
+          backgroundColor: theme.colors.surface0,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        checkboxBoxChecked: {
+          borderColor: theme.colors.statusSuccess,
+          backgroundColor: theme.colors.statusSuccess,
+        },
+        stepBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 4,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.16) ?? theme.colors.surface0,
+        },
+        stepText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.accent,
+        },
+        catBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(accent), 0.45) ?? theme.colors.border,
+        },
+        catText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: accent,
+        },
+        rangeBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 4,
+          backgroundColor: theme.colors.surface0,
+        },
+        rangeText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        updatedBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusSuccess), 0.18) ?? theme.colors.surface0,
+        },
+        updatedBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusSuccess,
+        },
+        title: {
+          fontSize: fonts.text,
+          fontWeight: "600",
+          color: theme.colors.foreground,
+        },
+        spacer: { flex: 1 },
+        mutedBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 6,
+          paddingVertical: 2,
+          borderRadius: 4,
+        },
+        mutedBtnText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        repliesWrap: { gap: 6 },
+        earlierToggle: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 8,
+          paddingVertical: 5,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        earlierToggleText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        composer: { gap: 6, paddingTop: 4 },
+        input: {
+          minHeight: 38,
+          paddingHorizontal: 8,
+          paddingVertical: 6,
+          borderWidth: 1,
+          borderRadius: 6,
+          borderColor: focused
+            ? theme.colors.accent
+            : hasDraft
+              ? (tintOf(processColor(theme.colors.statusWarning), 0.6) ?? theme.colors.border)
+              : theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          color: theme.colors.foreground,
+          fontSize: fonts.commentText,
+        },
+        composerFooter: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 6,
+        },
+        statusHint: {
+          fontSize: fonts.small,
+          color: hasDraft ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+        },
+        composerBtns: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        },
+        primaryBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 5,
+          backgroundColor: theme.colors.accent,
+        },
+        primaryBtnText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.surface0,
+        },
+        disabled: { opacity: 0.45 },
+      }),
+    [theme, fonts, accent, highlighted, hasUnreadUpdate, focused, hasDraft, annotation.resolved, collapsed],
+  );
+
+  async function submitImmediate(): Promise<void> {
+    if (!hasDraft || busy || sending) {
+      return;
+    }
+
+    setBusy(true);
+
+    try {
+      await onSendImmediateReply();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useKeys(replyInputId, (event) => {
+    if (!shouldSendOnKey(event, enterBehavior)) {
+      return false;
+    }
+
+    if (hasDraft && !busy && !sending) {
+      void submitImmediate();
+    }
+
+    return true;
+  });
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.headerRow}>
+        <Pressable
+          accessibilityRole="button"
+          style={styles.headerMain}
+          onPress={() => {
+            onSelect();
+
+            if (collapsed) {
+              setCollapsed(false);
+            }
+          }}
+        >
+          {annotation.order !== undefined ? (
+            <View style={styles.stepBadge}>
+              <Text style={styles.stepText}>#{annotation.order}</Text>
+            </View>
+          ) : null}
+          <View style={styles.catBadge}>
+            <Text style={styles.catText}>{meta.label}</Text>
+          </View>
+          <View style={styles.rangeBadge}>
+            <Text style={styles.rangeText}>{rangeText}</Text>
+          </View>
+          {hasUnreadUpdate ? (
+            <View style={styles.updatedBadge}>
+              <Text style={styles.updatedBadgeText}>
+                {hasNewAgentReply ? "AI 有新回复" : "AI 已更新"}
+              </Text>
+            </View>
+          ) : null}
+          {collapsed && collapsedPreview.length > 0 ? (
+            <Text style={styles.collapsedPreview} numberOfLines={1}>
+              {collapsedPreview}
+            </Text>
+          ) : null}
+        </Pressable>
+        <View style={styles.headerActions}>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: annotation.resolved }}
+            style={styles.resolveCheckBtn}
+            onPress={() => {
+              const nextResolved = !annotation.resolved;
+
+              setCollapsed(nextResolved);
+              onToggleResolved(nextResolved);
+            }}
+          >
+            <View
+              style={[styles.checkboxBox, annotation.resolved && styles.checkboxBoxChecked]}
+            >
+              {annotation.resolved ? (
+                <Icon name="Check" size={10} color={theme.colors.surface0} />
+              ) : null}
+            </View>
+            <Text
+              style={[
+                styles.mutedBtnText,
+                annotation.resolved
+                  ? { color: theme.colors.statusSuccess, fontWeight: "600" }
+                  : null,
+              ]}
+            >
+              已解决
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={collapsed ? "展开解释卡片" : "折叠解释卡片"}
+            style={styles.mutedBtn}
+            onPress={() => {
+              setCollapsed((now) => !now);
+            }}
+          >
+            <Icon
+              name={collapsed ? "ChevronRight" : "ChevronDown"}
+              size={14}
+              color={theme.colors.foregroundMuted}
+            />
+          </Pressable>
+        </View>
+      </View>
+
+      {collapsed ? null : (
+        <>
+          {annotation.title !== undefined && annotation.title.length > 0 ? (
+            <Text style={styles.title}>{annotation.title}</Text>
+          ) : null}
+
+          <Markdown>{annotation.body}</Markdown>
+
+          {historyReplies.length > 0 ? (
+            <View style={styles.repliesWrap}>
+              {earlierReplies.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.earlierToggle}
+                  onPress={() => {
+                    setShowEarlierReplies((open) => !open);
+                  }}
+                >
+                  <Icon
+                    name={showEarlierReplies ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={styles.earlierToggleText}>
+                    {showEarlierReplies
+                      ? `收起更早的 ${String(earlierReplies.length)} 条历史对话`
+                      : `展开更早的 ${String(earlierReplies.length)} 条历史对话`}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {showEarlierReplies
+                ? earlierReplies.map((rep) => (
+                    <HistoryReplyRow
+                      key={rep.id}
+                      reply={rep}
+                      sending={sending}
+                      onDelete={() => onDeleteReply(rep.id)}
+                      theme={theme}
+                    />
+                  ))
+                : null}
+              {visibleReplies.map((rep) => (
+                <HistoryReplyRow
+                  key={rep.id}
+                  reply={rep}
+                  sending={sending}
+                  onDelete={() => onDeleteReply(rep.id)}
+                  theme={theme}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          <View style={styles.composer}>
+            <View nativeID={replyInputId}>
+              <TextInput
+                multiline
+                value={draftText}
+                onChangeText={onChangeDraftText}
+                onFocus={() => {
+                  setFocused(true);
+                  onSelect();
+                }}
+                onBlur={() => {
+                  setFocused(false);
+                }}
+                style={styles.input}
+                placeholder={
+                  enterBehavior === "send"
+                    ? "输入意见，Enter 立即发送，Shift+Enter 换行（留着也可随全局一起发）…"
+                    : "输入意见，Enter 换行，Ctrl/⌘+Enter 立即发送（留着也可随全局一起发）…"
+                }
+                placeholderTextColor={theme.colors.foregroundMuted}
+              />
+            </View>
+            <View style={styles.composerFooter}>
+              <Text style={styles.statusHint}>
+                {hasDraft
+                  ? savingDraft
+                    ? "准备发送…"
+                    : "已填写 · 将随全局一起发送"
+                  : "填好后可随全局一起发"}
+              </Text>
+              <View style={styles.composerBtns}>
+                {hasDraft ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy || sending}
+                    onPress={() => {
+                      onChangeDraftText("");
+                    }}
+                  >
+                    <Text style={styles.mutedBtnText}>清空</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy || sending || !hasDraft}
+                  style={[styles.primaryBtn, (busy || sending || !hasDraft) && styles.disabled]}
+                  onPress={() => {
+                    void submitImmediate();
+                  }}
+                >
+                  <Icon name="Send" size={12} color={theme.colors.surface0} />
+                  <Text style={styles.primaryBtnText}>立即发送</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
+export function LineCommentCard({
+  comment,
+  sending,
+  onEdit,
+  onDelete,
+  onSendImmediate,
+  theme,
+}: {
+  comment: LineComment;
+  sending: boolean;
+  onEdit: (body: string) => Promise<void>;
+  onDelete: () => Promise<void>;
+  onSendImmediate: () => Promise<void>;
+  theme: PluginTheme;
+}): ReactElement {
+  const fonts = useContext(FontSizesContext);
+  const enterBehavior = useContext(EnterBehaviorContext);
+  const editInputId = useId();
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(comment.body);
+
+  useKeys(editInputId, (event) => {
+    if (!editing || !shouldSendOnKey(event, enterBehavior)) {
+      return false;
+    }
+
+    const trimmed = text.trim();
+
+    if (trimmed.length > 0) {
+      void onEdit(trimmed).then(() => {
+        setEditing(false);
+      });
+    }
+
+    return true;
+  });
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        card: {
+          gap: 6,
+          padding: 10,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderLeftWidth: 3,
+          borderColor: theme.colors.border,
+          borderLeftColor:
+            comment.status === "draft" ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+          backgroundColor: theme.colors.surface1,
+        },
+        head: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        },
+        tag: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color:
+            comment.status === "draft" ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+        },
+        range: { fontSize: fonts.small, color: theme.colors.foregroundMuted },
+        actions: { flexDirection: "row", alignItems: "center", gap: 8 },
+        actionText: { fontSize: fonts.small, color: theme.colors.foregroundMuted },
+        sendText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.accent },
+        input: {
+          minHeight: 54,
+          padding: 6,
+          borderWidth: 1,
+          borderRadius: 4,
+          borderColor: theme.colors.accent,
+          color: theme.colors.foreground,
+          backgroundColor: theme.colors.surface0,
+          fontSize: fonts.commentText,
+        },
+        btnRow: { flexDirection: "row", justifyContent: "flex-end", gap: 8 },
+        saveBtn: {
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 4,
+          backgroundColor: theme.colors.accent,
+        },
+        saveText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.surface0 },
+      }),
+    [theme, fonts, comment.status],
+  );
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.head}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={styles.tag}>
+            {comment.status === "draft" ? "行内意见 · 将随全局一起发" : "行内意见 · 已发回原对话"}
+          </Text>
+          <Text style={styles.range}>
+            {formatLineRange(comment.startLine, comment.endLine, comment.side)}
+          </Text>
+        </View>
+        {!editing ? (
+          <View style={styles.actions}>
+            {comment.status === "draft" ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={sending}
+                  onPress={() => {
+                    void onSendImmediate();
+                  }}
+                >
+                  <Text style={styles.sendText}>立即发送</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={sending}
+                  onPress={() => {
+                    setText(comment.body);
+                    setEditing(true);
+                  }}
+                >
+                  <Text style={styles.actionText}>编辑</Text>
+                </Pressable>
+              </>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={sending}
+              onPress={() => {
+                void onDelete();
+              }}
+            >
+              <Text style={styles.actionText}>删除</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+
+      {editing ? (
+        <View style={{ gap: 6 }}>
+          <View nativeID={editInputId}>
+            <TextInput
+              multiline
+              value={text}
+              onChangeText={setText}
+              style={styles.input}
+              placeholderTextColor={theme.colors.foregroundMuted}
+            />
+          </View>
+          <View style={styles.btnRow}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setEditing(false);
+              }}
+            >
+              <Text style={styles.actionText}>取消</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              style={styles.saveBtn}
+              disabled={text.trim().length === 0}
+              onPress={() => {
+                const trimmed = text.trim();
+
+                if (trimmed.length > 0) {
+                  void onEdit(trimmed).then(() => {
+                    setEditing(false);
+                  });
+                }
+              }}
+            >
+              <Text style={styles.saveText}>保存</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : (
+        <Markdown>{comment.body}</Markdown>
+      )}
+    </View>
+  );
+}
+
+export function InlineLineCommentComposer({
+  path,
+  side,
+  line,
+  sending,
+  onSaveDraft,
+  onSendImmediate,
+  onCancel,
+  theme,
+}: {
+  path: string;
+  side: "new" | "old";
+  line: number;
+  sending: boolean;
+  onSaveDraft: (body: string) => Promise<void>;
+  onSendImmediate: (body: string) => Promise<void>;
+  onCancel: () => void;
+  theme: PluginTheme;
+}): ReactElement {
+  const fonts = useContext(FontSizesContext);
+  const enterBehavior = useContext(EnterBehaviorContext);
+  const inlineInputId = useId();
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useKeys(inlineInputId, (event) => {
+    if (!shouldSendOnKey(event, enterBehavior)) {
+      return false;
+    }
+
+    const trimmed = body.trim();
+
+    if (trimmed.length > 0 && !busy && !sending) {
+      setBusy(true);
+      void onSendImmediate(trimmed).finally(() => {
+        setBusy(false);
+      });
+    }
+
+    return true;
+  });
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        box: {
+          gap: 6,
+          padding: 10,
+          marginVertical: 4,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface1,
+        },
+        label: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.foregroundMuted },
+        input: {
+          minHeight: 54,
+          padding: 8,
+          borderWidth: 1,
+          borderRadius: 6,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          color: theme.colors.foreground,
+          fontSize: fonts.commentText,
+        },
+        btns: {
+          flexDirection: "row",
+          justifyContent: "flex-end",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "wrap",
+        },
+        cancelText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          paddingHorizontal: 6,
+        },
+        secondaryBtn: {
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        secondaryText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.foreground },
+        primaryBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 5,
+          backgroundColor: theme.colors.accent,
+        },
+        primaryText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.surface0 },
+        disabled: { opacity: 0.5 },
+      }),
+    [theme, fonts],
+  );
+
+  return (
+    <View style={styles.box}>
+      <Text style={styles.label}>
+        在 {path} ({formatLineRange(line, line, side)}) 添加行内意见
+      </Text>
+      <View nativeID={inlineInputId}>
+        <TextInput
+          multiline
+          autoFocus
+          value={body}
+          onChangeText={setBody}
+          style={styles.input}
+          placeholder={
+            enterBehavior === "send"
+              ? "写下修改意见，Enter 立即发送，Shift+Enter 换行…"
+              : "写下修改意见，Enter 换行，Ctrl/⌘+Enter 立即发送…"
+          }
+          placeholderTextColor={theme.colors.foregroundMuted}
+        />
+      </View>
+      <View style={styles.btns}>
+        <Pressable accessibilityRole="button" onPress={onCancel}>
+          <Text style={styles.cancelText}>取消</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy || body.trim().length === 0}
+          style={[styles.secondaryBtn, (busy || body.trim().length === 0) && styles.disabled]}
+          onPress={() => {
+            const trimmed = body.trim();
+
+            if (trimmed.length === 0) {
+              return;
+            }
+
+            setBusy(true);
+            void onSaveDraft(trimmed).finally(() => {
+              setBusy(false);
+            });
+          }}
+        >
+          <Text style={styles.secondaryText}>保留（随全局发）</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy || sending || body.trim().length === 0}
+          style={[
+            styles.primaryBtn,
+            (busy || sending || body.trim().length === 0) && styles.disabled,
+          ]}
+          onPress={() => {
+            const trimmed = body.trim();
+
+            if (trimmed.length === 0) {
+              return;
+            }
+
+            setBusy(true);
+            void onSendImmediate(trimmed).finally(() => {
+              setBusy(false);
+            });
+          }}
+        >
+          <Icon name="Send" size={12} color={theme.colors.surface0} />
+          <Text style={styles.primaryText}>立即发送</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}

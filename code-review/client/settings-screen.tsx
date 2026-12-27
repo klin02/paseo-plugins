@@ -1,0 +1,231 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useSettings } from "@getpaseo/plugin/client";
+import {
+  Loading,
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import type { ReactElement } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { StyleSheet, Text } from "react-native";
+
+import {
+  enterBehaviorOf,
+  fontSizeRanges,
+  layoutSettings,
+  lineLengthRange,
+  tabSizeRange,
+  viewSettings,
+} from "../shared/settings";
+import type { LayoutValues } from "../shared/settings";
+import { debounced } from "./debounce";
+import { sizeOptions } from "./fonts";
+import { keyList, keysText } from "./key-list";
+import { layoutSettingsOf, lineLengthOf, noLayout, settingsOf, viewDefaults } from "./settings";
+import type { Settings } from "./settings";
+import { onMac, useLatest } from "./web";
+
+// The styles a diff can show in.
+const diffStyles = [
+  { label: "Auto", value: "auto" },
+  { label: "Inline", value: "inline" },
+  { label: "Side by side", value: "side by side" },
+] as const;
+
+const enterBehaviors = [
+  { label: "Enter 发送，Shift+Enter 换行", value: "send" },
+  { label: "Enter 换行，Ctrl/⌘+Enter 发送", value: "newline" },
+] as const;
+
+const diffSizes = sizeOptions(fontSizeRanges.diff);
+const panelSizes = sizeOptions(fontSizeRanges.panel);
+const tabSizes = sizeOptions(tabSizeRange);
+
+// How long typing pauses before the line length typed is saved.
+const typingPause = 500;
+
+// Paseo's own sizes, though its code size says it sizes diffs, don't reach Better Diff, and its zoom
+// reaches everything.
+const sizesInfo =
+  "Paseo's own font sizes, under Appearance, don't change Code Review. Zooming Paseo in or out scales Code Review with it";
+
+interface LineLengthProps {
+  settings: Settings<LayoutValues>;
+}
+
+// The line length as it's typed, saved once typing pauses on one the settings take, or at once on
+// leaving the page.
+function LineLength({ settings }: LineLengthProps): ReactElement {
+  const [typed, setTyped] = useState(String(settings.values.lineLength));
+  // The settings as they are when typing pauses, which a save changes, rather than as they were
+  // when the length was typed.
+  const latest = useLatest(settings);
+  const save = useMemo(() => debounced(typingPause), []);
+
+  useEffect(() => save.flush, [save]);
+
+  return (
+    <SettingsInput
+      label="Line length"
+      hint="Characters per line Auto needs room for on each side. Set it to where your code wraps"
+      initialValue={typed}
+      onChangeText={(text) => {
+        const lineLength = lineLengthOf(text);
+
+        setTyped(text);
+        save.set(
+          lineLength === undefined
+            ? undefined
+            : () => {
+                if (lineLength !== latest.current.values.lineLength) {
+                  void latest.current.change({ lineLength });
+                }
+              },
+        );
+      }}
+      error={
+        lineLengthOf(typed) === undefined
+          ? `Enter a whole number from ${lineLengthRange.min} to ${lineLengthRange.max}`
+          : null
+      }
+    />
+  );
+}
+
+interface KeysProps {
+  theme: PluginTheme;
+}
+
+// Every key of the panel, by where focus is, and what it does.
+function Keys({ theme }: KeysProps): ReactElement {
+  const mac = onMac();
+
+  const styles = useMemo(
+    () => StyleSheet.create({ keys: { color: theme.colors.foreground } }),
+    [theme],
+  );
+
+  return (
+    <>
+      {keyList.map(({ title, info, lines }) => (
+        <SettingsSection key={title} title={title} info={info}>
+          <SettingsCard>
+            {lines.map((line) => (
+              <SettingsRow key={[line.place, ...line.commands].join(" ")} label={line.does}>
+                <Text style={styles.keys}>{keysText(line, mac)}</Text>
+              </SettingsRow>
+            ))}
+          </SettingsCard>
+        </SettingsSection>
+      ))}
+    </>
+  );
+}
+
+// Better Diff's page in Paseo's settings, which lists the panel's keys after the settings, the last
+// of which shows them in the panel or not.
+export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
+  const toast = useToast();
+  const settings = settingsOf(useSettings(viewSettings), viewDefaults, toast.error);
+  const device = settingsOf(useSettings(layoutSettings), noLayout, toast.error);
+
+  if (settings === undefined || device === undefined) {
+    return <Loading />;
+  }
+
+  const layout = layoutSettingsOf(device, settings.values);
+
+  return (
+    <>
+      <SettingsSection title="Review input">
+        <SettingsCard>
+          <SettingsSelect
+            label="Enter key in reply boxes"
+            hint="Default sends on Enter and inserts a newline on Shift+Enter"
+            value={enterBehaviorOf(settings.values)}
+            options={enterBehaviors}
+            onValueChange={(enterBehavior) => {
+              void settings.change({ enterBehavior });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Layout">
+        <SettingsCard>
+          <SettingsSelect
+            label="Diff style"
+            hint="Auto shows diffs side by side where lines of the line length fit, and inline where they don't"
+            value={layout.values.diffStyle}
+            options={diffStyles}
+            onValueChange={(diffStyle) => {
+              void layout.change({ diffStyle });
+            }}
+          />
+          <LineLength settings={layout} />
+          <SettingsSelect
+            label="Tab size"
+            hint="Columns between tab stops in diff lines"
+            value={String(settings.values.tabSize)}
+            options={tabSizes}
+            onValueChange={(size) => {
+              void settings.change({ tabSize: Number(size) });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Whitespace changes">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Hide whitespace"
+            hint="Hunk and line actions leave the changes it hides as they are, and file actions include them"
+            value={settings.values.hideWhitespace}
+            onValueChange={(hideWhitespace) => {
+              void settings.change({ hideWhitespace });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Font sizes" info={sizesInfo}>
+        <SettingsCard>
+          <SettingsSelect
+            label="Diff font size"
+            hint="Used for diff lines and line numbers"
+            value={String(layout.values.diffFontSize)}
+            options={diffSizes}
+            onValueChange={(size) => {
+              void layout.change({ diffFontSize: Number(size) });
+            }}
+          />
+          <SettingsSelect
+            label="Panel font size"
+            hint="Used for the file list, bars, and buttons"
+            value={String(layout.values.panelFontSize)}
+            options={panelSizes}
+            onValueChange={(size) => {
+              void layout.change({ panelFontSize: Number(size) });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Keyboard">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Show keys"
+            hint="A strip along the bottom of the panel shows the keys that work where focus is"
+            value={settings.values.showKeys}
+            onValueChange={(showKeys) => {
+              void settings.change({ showKeys });
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <Keys theme={theme} />
+    </>
+  );
+}

@@ -1,0 +1,241 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { parseRawUnifiedPatch, readAiReviewSectionDiff } from "./ai-review-diff";
+import {
+  clearAiReview,
+  handleAiReviewMarkSent,
+  handleAiReviewReply,
+  listAiReviews,
+  publishAiReview,
+  updateAiReview,
+} from "./ai-review-store";
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+}
+
+describe("parseRawUnifiedPatch", () => {
+  it("parses multi-file standard unified diff patches", () => {
+    const patch = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -10,3 +10,4 @@",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+const c = 4;",
+      " export { a, b };",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- /dev/null",
+      "+++ b/src/b.ts",
+      "@@ -0,0 +1,2 @@",
+      "+export const hello = 'world';",
+      "+export const n = 42;",
+    ].join("\n");
+
+    const files = parseRawUnifiedPatch(patch);
+
+    expect(files).toHaveLength(2);
+    expect(files[0]?.path).toBe("src/a.ts");
+    expect(files[0]?.diff.added).toBe(2);
+    expect(files[0]?.diff.removed).toBe(1);
+    expect(files[0]?.diff.hunks[0]?.newStart).toBe(10);
+    expect(files[1]?.path).toBe("src/b.ts");
+    expect(files[1]?.diff.added).toBe(2);
+  });
+});
+
+describe("readAiReviewSectionDiff across multiple subdirectories", () => {
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempRoots.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads working changes, commit diffs, file whitelists, and raw patches from subdirectories", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "paseo-ai-review-"));
+
+    tempRoots.push(parent);
+
+    // Subdirectory A: uncommitted working changes + untracked file
+    const subA = join(parent, "sub-a");
+
+    initRepo(subA);
+    writeFileSync(join(subA, "core.ts"), "export const x = 1;\nexport const y = 2;\n");
+    writeFileSync(join(subA, "ignored-noise.ts"), "export const noise = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: subA });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: subA });
+
+    writeFileSync(join(subA, "core.ts"), "export const x = 10;\nexport const y = 2;\n");
+    writeFileSync(join(subA, "ignored-noise.ts"), "export const noise = 999;\n");
+    writeFileSync(join(subA, "added.ts"), "export const fresh = true;\n");
+
+    // Subdirectory B: committed change
+    const subB = join(parent, "sub-b");
+
+    initRepo(subB);
+    writeFileSync(join(subB, "iface.h"), "int ping(void);\n");
+    execFileSync("git", ["add", "."], { cwd: subB });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: subB });
+    writeFileSync(join(subB, "iface.h"), "int ping(int timeout_ms);\n");
+    execFileSync("git", ["add", "."], { cwd: subB });
+    execFileSync("git", ["commit", "-q", "-m", "add timeout"], { cwd: subB });
+
+    const diffA = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: {
+        id: "sub-a",
+        label: "Sub A",
+        directory: "sub-a",
+        source: { kind: "working" },
+        files: ["core.ts", "added.ts"],
+      },
+    });
+
+    expect(diffA.error).toBeUndefined();
+    expect(diffA.files.map((f) => f.path).toSorted()).toEqual(["added.ts", "core.ts"]);
+
+    const diffB = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: {
+        id: "sub-b",
+        label: "Sub B",
+        directory: "sub-b",
+        source: { kind: "commit", commit: "HEAD" },
+      },
+    });
+
+    expect(diffB.error).toBeUndefined();
+    expect(diffB.files).toHaveLength(1);
+    expect(diffB.files[0]?.path).toBe("iface.h");
+
+    const diffPatch = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: {
+        id: "patch-sec",
+        label: "Virtual Patch",
+        directory: "non-git-dir",
+        source: {
+          kind: "patch",
+          patch: "--- a/note.txt\n+++ b/note.txt\n@@ -1,1 +1,2 @@\n line1\n+line2\n",
+        },
+      },
+    });
+
+    expect(diffPatch.files).toHaveLength(1);
+    expect(diffPatch.files[0]?.path).toBe("note.txt");
+  });
+});
+
+describe("ai-review-store lifecycle", () => {
+  const testWorkspace = `test-wks-${String(Date.now())}`;
+
+  afterEach(async () => {
+    const listed = await listAiReviews({ workspaceId: testWorkspace });
+
+    for (const review of listed.reviews) {
+      await clearAiReview(testWorkspace, review.id);
+    }
+  });
+
+  it("publishes, records user replies, marks sent, and preserves threads on AI updates", async () => {
+    const published = await publishAiReview({
+      workspaceId: testWorkspace,
+      sourceAgentId: "agent-main-1",
+      sourceAgentTitle: "Main Coding Session",
+      title: "跨子目录协议升级",
+      summary: "同步修改了 sub-a 与 sub-b。",
+      sections: [
+        { id: "a", label: "Sub A", directory: "sub-a", source: { kind: "working" } },
+        { id: "b", label: "Sub B", directory: "sub-b", source: { kind: "commit", commit: "HEAD" } },
+      ],
+      annotations: [
+        {
+          id: "ann-1",
+          sectionId: "a",
+          path: "core.ts",
+          startLine: 1,
+          endLine: 1,
+          title: "调整常量默认值",
+          body: "把 `x` 从 1 改为 10 以匹配新协议。",
+          category: "design",
+          order: 1,
+        },
+      ],
+    });
+
+    expect(published.sourceAgentId).toBe("agent-main-1");
+    expect(published.annotations).toHaveLength(1);
+
+    const autoDraft1 = await handleAiReviewReply({
+      workspaceId: testWorkspace,
+      reviewId: published.id,
+      action: {
+        kind: "set-annotation-draft",
+        annotationId: "ann-1",
+        body: "初步意见",
+      },
+    });
+
+    expect(autoDraft1.review.annotations[0]?.replies).toHaveLength(1);
+    expect(autoDraft1.review.annotations[0]?.replies[0]?.body).toBe("初步意见");
+
+    const addedReply = await handleAiReviewReply({
+      workspaceId: testWorkspace,
+      reviewId: published.id,
+      action: {
+        kind: "set-annotation-draft",
+        annotationId: "ann-1",
+        body: "这里改成 10 会不会影响旧版测试？",
+      },
+    });
+
+    expect(addedReply.createdId).toBe(autoDraft1.createdId);
+    expect(addedReply.review.annotations[0]?.replies).toHaveLength(1);
+    expect(addedReply.review.annotations[0]?.replies[0]?.status).toBe("draft");
+
+    const sent = await handleAiReviewMarkSent({
+      workspaceId: testWorkspace,
+      reviewId: published.id,
+      replyIds: [addedReply.createdId ?? ""],
+      commentIds: [],
+      generalMessage: "整体思路没问题，注意两个子目录命名保持一致。",
+    });
+
+    expect(sent.review.annotations[0]?.replies[0]?.status).toBe("sent");
+    expect(sent.review.generalReplies).toHaveLength(1);
+    expect(sent.review.generalReplies[0]?.author).toBe("user");
+
+    const updated = await updateAiReview({
+      workspaceId: testWorkspace,
+      sourceAgentId: "agent-main-1",
+      sourceAgentTitle: "Main Coding Session",
+      reviewId: published.id,
+      aiReplies: [
+        {
+          annotationId: "ann-1",
+          body: "已补充兼容配置，旧版测试全部通过。",
+          resolve: true,
+        },
+      ],
+      globalReply: "已统一两个子目录里的命名。",
+    });
+
+    expect(updated.annotations[0]?.resolved).toBe(true);
+    expect(updated.annotations[0]?.replies).toHaveLength(2);
+    expect(updated.annotations[0]?.replies[1]?.author).toBe("agent");
+    expect(updated.generalReplies).toHaveLength(2);
+    expect(updated.generalReplies[1]?.author).toBe("agent");
+  });
+});
