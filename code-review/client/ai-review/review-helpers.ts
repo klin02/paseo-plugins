@@ -428,7 +428,7 @@ export function formatReviewFeedbackPrompt(
 
   lines.push(
     "",
-    "请在修改代码或答复后，调用 `code_review_update`（用 `aiReplies` 回复对应 `annotationId`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里只需回复 1~2 句简短结论并提醒我到 Code Review 面板查看详情即可，不必把详细解释重复贴到主对话中。",
+    "请在修改代码或答复后，调用 `code_review_update`（用 `aiReplies` 回复对应 `annotationId`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里请以 `[Code Review] ` 开头回复 1~2 句简短结论并提醒到 Code Review 面板查看详情（便于主会话自动折叠，不要把详细解释重复贴一遍）。",
   );
 
   return lines.join("\n");
@@ -549,8 +549,7 @@ export function detectReviewUpdates(
       old.body !== ann.body ||
       old.title !== ann.title ||
       old.startLine !== ann.startLine ||
-      old.endLine !== ann.endLine ||
-      old.resolved !== ann.resolved;
+      old.endLine !== ann.endLine;
 
     if (hasNewAgentReply) {
       newAgentReplyAnnotationIds.push(ann.id);
@@ -680,6 +679,46 @@ export function parseReviewFeedbackMessage(text: string): ParsedReviewFeedback |
     summary,
     preview,
     fullText: trimmed,
+  };
+}
+
+export interface ParsedReviewAssistantReply {
+  summary: string;
+  fullText: string;
+  phase: "streaming" | "complete";
+}
+
+const assistantPrefixPattern = /^(?:\*\*)?\[Code Review\](?:\*\*)?[\s:：-]*/u;
+
+export function parseReviewAssistantMessage(
+  text: string,
+  phase: "streaming" | "complete",
+): ParsedReviewAssistantReply | null {
+  const trimmed = text.trim();
+
+  if (!assistantPrefixPattern.test(trimmed)) {
+    return null;
+  }
+
+  const body = trimmed.replace(assistantPrefixPattern, "").trim();
+  const firstLine =
+    body
+      .split("\n")
+      .map((line) => line.replace(/^#+\s*/u, "").replace(/^[-*]\s+/u, "").trim())
+      .find((line) => line.length > 0) ?? "";
+  const summary =
+    firstLine.length > 96
+      ? `${firstLine.slice(0, 96)}…`
+      : firstLine.length > 0
+        ? firstLine
+        : phase === "streaming"
+          ? "正在整理回复…"
+          : "已同步到 Code Review 面板";
+
+  return {
+    summary,
+    fullText: body.length > 0 ? body : trimmed,
+    phase,
   };
 }
 

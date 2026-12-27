@@ -10,13 +10,23 @@ import { Pressable, StyleSheet, Text, View, processColor } from "react-native";
 import { z } from "zod";
 
 import { tintOf } from "../tints";
-import { parseReviewFeedbackMessage, summarizeReviewToolCall } from "./review-helpers";
+import {
+  parseReviewAssistantMessage,
+  parseReviewFeedbackMessage,
+  summarizeReviewToolCall,
+} from "./review-helpers";
 
 const feedbackSchema = z.object({
   title: z.string(),
   summary: z.string(),
   preview: z.string(),
   fullText: z.string(),
+});
+
+const assistantReplySchema = z.object({
+  summary: z.string(),
+  fullText: z.string(),
+  phase: z.enum(["streaming", "complete"]),
 });
 
 const toolCallSchema = z.object({
@@ -28,6 +38,7 @@ const toolCallSchema = z.object({
 });
 
 type FeedbackData = z.output<typeof feedbackSchema>;
+type AssistantReplyData = z.output<typeof assistantReplySchema>;
 type ToolCallData = z.output<typeof toolCallSchema>;
 
 function makeFeedbackRenderer(onOpenPanel: (workspaceId: string) => void) {
@@ -132,6 +143,128 @@ function makeFeedbackRenderer(onOpenPanel: (workspaceId: string) => void) {
             <Text style={styles.tag}>Code Review 反馈</Text>
             <Text style={styles.summary} numberOfLines={1}>
               {headline}
+            </Text>
+          </Pressable>
+          {workspaceId !== null && workspaceId.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              style={styles.openBtn}
+              onPress={() => {
+                onOpenPanel(workspaceId);
+              }}
+            >
+              <Text style={styles.openBtnText}>打开面板</Text>
+            </Pressable>
+          ) : null}
+        </View>
+        {expanded ? (
+          <View style={styles.body}>
+            <Markdown>{item.data.fullText}</Markdown>
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+}
+
+function makeAssistantReplyRenderer(onOpenPanel: (workspaceId: string) => void) {
+  return function ReviewAssistantReplyTimelineRow({
+    agentId,
+    item,
+    theme,
+  }: PluginTimelineItemProps<AssistantReplyData>): ReactElement {
+    const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
+    const [expanded, setExpanded] = useState(false);
+    const small = theme.fontSize?.sm ?? 12;
+    const isStreaming = item.data.phase === "streaming";
+
+    const styles = useMemo(
+      () =>
+        StyleSheet.create({
+          card: {
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor:
+              tintOf(processColor(theme.colors.statusSuccess), 0.35) ?? theme.colors.border,
+            backgroundColor:
+              tintOf(processColor(theme.colors.statusSuccess), 0.06) ?? theme.colors.surface1,
+            overflow: "hidden",
+          },
+          header: {
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+          },
+          headerMain: {
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+          },
+          tag: {
+            fontSize: small,
+            fontWeight: "600",
+            color: isStreaming ? theme.colors.accent : theme.colors.statusSuccess,
+            flexShrink: 0,
+          },
+          summary: {
+            flex: 1,
+            minWidth: 0,
+            fontSize: small,
+            color: theme.colors.foreground,
+          },
+          openBtn: {
+            paddingHorizontal: 7,
+            paddingVertical: 3,
+            borderRadius: 5,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            flexShrink: 0,
+          },
+          openBtnText: {
+            fontSize: small,
+            fontWeight: "600",
+            color: theme.colors.accent,
+          },
+          body: {
+            paddingHorizontal: 12,
+            paddingBottom: 10,
+            paddingTop: 4,
+            borderTopWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          },
+        }),
+      [theme, small, isStreaming],
+    );
+
+    return (
+      <View style={styles.card}>
+        <View style={styles.header}>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.headerMain}
+            onPress={() => {
+              setExpanded((open) => !open);
+            }}
+          >
+            <Icon
+              name={expanded ? "ChevronDown" : "ChevronRight"}
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Icon
+              name={isStreaming ? "GitCompareArrows" : "Check"}
+              size={13}
+              color={isStreaming ? theme.colors.accent : theme.colors.statusSuccess}
+            />
+            <Text style={styles.tag}>{isStreaming ? "Code Review 回复中" : "Code Review 回复"}</Text>
+            <Text style={styles.summary} numberOfLines={1}>
+              {item.data.summary}
             </Text>
           </Pressable>
           {workspaceId !== null && workspaceId.length > 0 ? (
@@ -342,6 +475,44 @@ export function registerReviewTimeline(
       version: 1,
       schema: feedbackSchema,
       Component: makeFeedbackRenderer(onOpenPanel),
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineTransformer({
+      id: "code-review-reply-fold",
+      query: { itemType: "assistant_message" },
+      transform({ item, phase }) {
+        const parsed = parseReviewAssistantMessage(item.text, phase);
+
+        if (parsed === null) {
+          return undefined;
+        }
+
+        return {
+          items: [
+            {
+              type: "plugin",
+              kind: "code-review-reply",
+              version: 1,
+              data: {
+                summary: parsed.summary,
+                fullText: parsed.fullText,
+                phase: parsed.phase,
+              },
+            },
+          ],
+        };
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: "code-review-reply",
+      version: 1,
+      schema: assistantReplySchema,
+      Component: makeAssistantReplyRenderer(onOpenPanel),
     }),
   );
 

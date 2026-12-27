@@ -6,6 +6,7 @@ import {
   draftItemsOf,
   formatReviewFeedbackPrompt,
   matchAnnotationsToHunks,
+  parseReviewAssistantMessage,
   parseReviewFeedbackMessage,
   sectionGuideItemsOf,
   shouldSendOnKey,
@@ -199,6 +200,21 @@ describe("detectReviewUpdates", () => {
     expect(updates.updatedAnnotationIds).toEqual(["ann-1"]);
     expect(updates.newAgentReplyAnnotationIds).toEqual(["ann-1"]);
     expect(updates.updatedGlobal).toBe(true);
+
+    // Toggling resolved on an annotation is a local user action and must not mark unread AI updates.
+    const resolvedOnly: AiReviewDocument = {
+      ...base,
+      annotations: [
+        sampleAnnotation({ id: "ann-1", resolved: true }),
+        sampleAnnotation({ id: "ann-2" }),
+      ],
+    };
+
+    expect(detectReviewUpdates(base, resolvedOnly)).toEqual({
+      updatedAnnotationIds: [],
+      newAgentReplyAnnotationIds: [],
+      updatedGlobal: false,
+    });
   });
 });
 
@@ -305,5 +321,25 @@ describe("timeline folding parsers", () => {
     expect(
       summarizeReviewToolCall({ name: "run_command", status: "completed", detail: {} }),
     ).toBeNull();
+  });
+
+  it("folds [Code Review] prefixed assistant replies and leaves normal assistant replies untouched", () => {
+    const folded = parseReviewAssistantMessage(
+      "[Code Review] 已按 2 条意见修改反压逻辑并同步答复，详见 Code Review 面板。\n\n补充：单测已通过。",
+      "complete",
+    );
+
+    expect(folded?.summary).toBe("已按 2 条意见修改反压逻辑并同步答复，详见 Code Review 面板。");
+    expect(folded?.fullText).toContain("补充：单测已通过。");
+
+    const boldPrefix = parseReviewAssistantMessage(
+      "**[Code Review]** 已更新解释卡片。",
+      "streaming",
+    );
+
+    expect(boldPrefix?.summary).toBe("已更新解释卡片。");
+    expect(boldPrefix?.phase).toBe("streaming");
+
+    expect(parseReviewAssistantMessage("好的，我来帮你修这个编译报错。", "complete")).toBeNull();
   });
 });

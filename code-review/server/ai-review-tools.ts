@@ -87,7 +87,8 @@ const publishTool = defineAgentTool({
       text:
         `Published local Code Review "${doc.title}" (reviewId: ${doc.id}) with ` +
         `${String(doc.sections.length)} section(s) [${sectionList}] and ` +
-        `${String(doc.annotations.length)} explanation(s). The user can now inspect each subdirectory and reply in the Code Review panel.`,
+        `${String(doc.annotations.length)} explanation(s). The user can now inspect each subdirectory and reply in the Code Review panel. ` +
+        `Start your brief main-chat reply with "[Code Review] " (1-2 lines) so it folds cleanly in the main chat.`,
       structuredContent: {
         reviewId: doc.id,
         sectionIds: doc.sections.map((s) => s.id),
@@ -153,7 +154,9 @@ const updateTool = defineAgentTool({
     });
 
     return {
-      text: `Updated local Code Review "${doc.title}" (${doc.id}): ${String(doc.sections.length)} section(s), ${String(doc.annotations.length)} explanation(s).`,
+      text:
+        `Updated local Code Review "${doc.title}" (${doc.id}): ${String(doc.sections.length)} section(s), ${String(doc.annotations.length)} explanation(s). ` +
+        `Start your brief main-chat reply with "[Code Review] " (1-2 lines) so it folds cleanly in the main chat.`,
       structuredContent: { reviewId: doc.id },
     };
   },
@@ -191,7 +194,7 @@ const reviewInstruction =
   "(2) one `section` per modified subdirectory (explicitly setting `directory` and `source`: `working`, `staged`, `unstaged`, `commit`, `range`, or `patch`); " +
   "and (3) concise line-anchored `annotations` explaining the why/how. " +
   "When the user sends feedback from the Code Review panel, address their request and call `code_review_update` (using `aiReplies`, `globalReply`, and/or updated `summary`/annotations). " +
-  "Keep your main-chat reply to 1-3 brief lines stating the conclusion/result and reminding the user that detailed explanations are synced in the Code Review panel—do not repeat full code explanations in both places.";
+  "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";
 
 export function registerAiReviewAgentTools(server: PluginServerContext): void {
   server.addHook("agent.open.before", async ({ request }) => {
