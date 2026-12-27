@@ -740,18 +740,34 @@ function matchReviewToolKind(
   name: string,
   mcpTool?: string | undefined,
 ): "publish" | "update" | "clear" | null {
-  const candidate = mcpTool ?? name;
+  const candidates = [mcpTool, name]
+    .filter((item): item is string => typeof item === "string" && item.length > 0)
+    .map((item) => item.toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_|_$/gu, ""));
 
-  if (candidate === "code_review_publish" || candidate.endsWith("code_review_publish")) {
-    return "publish";
-  }
+  for (const candidate of candidates) {
+    if (
+      candidate === "code_review_publish" ||
+      candidate.endsWith("_code_review_publish") ||
+      candidate === "publish_local_code_review"
+    ) {
+      return "publish";
+    }
 
-  if (candidate === "code_review_update" || candidate.endsWith("code_review_update")) {
-    return "update";
-  }
+    if (
+      candidate === "code_review_update" ||
+      candidate.endsWith("_code_review_update") ||
+      candidate === "update_local_code_review"
+    ) {
+      return "update";
+    }
 
-  if (candidate === "code_review_clear" || candidate.endsWith("code_review_clear")) {
-    return "clear";
+    if (
+      candidate === "code_review_clear" ||
+      candidate.endsWith("_code_review_clear") ||
+      candidate === "clear_local_code_review"
+    ) {
+      return "clear";
+    }
   }
 
   return null;

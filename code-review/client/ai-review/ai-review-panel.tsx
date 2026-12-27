@@ -1,10 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useComposers, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View, processColor } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  processColor,
+  type TextInput as NativeTextInput,
+} from "react-native";
 
 import {
   aiReviewDeleteRpc,
@@ -22,7 +30,7 @@ import { useKeys } from "../keyboard";
 import { whileShown } from "../shown";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
-import { EnterBehaviorContext } from "./annotation-card";
+import { EnterBehaviorContext, ReplyDockContext } from "./annotation-card";
 import {
   categoryMeta,
   detectReviewUpdates,
@@ -52,6 +60,11 @@ export interface AiReviewPanelProps {
 }
 
 const OVERVIEW_TAB = "__overview__";
+
+type PinnedComposerMode =
+  | { kind: "closed" }
+  | { kind: "global" }
+  | { kind: "annotation"; annotationId: string };
 
 function GlobalThreadList({
   replies,
@@ -505,7 +518,8 @@ export function AiReviewPanel({
   const [diffMode, setDiffMode] = useState<DiffMode>("auto");
   const [explanationPlacement, setExplanationPlacement] = useState<ExplanationPlacement>("beside");
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
-  const [globalDockOpen, setGlobalDockOpen] = useState(false);
+  const [pinnedComposer, setPinnedComposer] = useState<PinnedComposerMode>({ kind: "closed" });
+  const pinnedInputRef = useRef<NativeTextInput>(null);
   const [globalNote, setGlobalNote] = useState("");
   const [refreshToken, setRefreshToken] = useState(0);
   const [sending, setSending] = useState(false);
@@ -702,12 +716,6 @@ export function AiReviewPanel({
   }, [activeReview, draftOverrides, draftTextOf]);
 
   const drafts = effectiveDrafts;
-
-  const targetComposers = useComposers(
-    activeReview?.sourceAgentId !== null && activeReview?.sourceAgentId !== undefined
-      ? { agentId: activeReview.sourceAgentId }
-      : { focused: true },
-  );
 
   const applyStoreUpdate = useCallback(
     (updated: AiReviewDocument) => {
@@ -980,29 +988,24 @@ export function AiReviewPanel({
     [resolveTargetAgentId, paseo, markSent, workspaceId, applyStoreUpdate, toast],
   );
 
-  const insertDraftsIntoComposer = useCallback(async () => {
-    const trimmedGeneral = globalNote.trim();
+  const focusAnnotationReply = useCallback(
+    (annotationId: string) => {
+      setActiveAnnotationId(annotationId);
+      clearAnnotationUnread(annotationId);
+      setPinnedComposer({ kind: "annotation", annotationId });
+      setTimeout(() => {
+        pinnedInputRef.current?.focus();
+      }, 16);
+    },
+    [clearAnnotationUnread],
+  );
 
-    if (activeReview === undefined || (drafts.length === 0 && trimmedGeneral.length === 0)) {
-      return;
-    }
-
-    const composer = targetComposers[0];
-
-    if (composer === undefined) {
-      toast.show("未找到对应对话的输入框，请先打开原对话标签页或直接点「发回原对话」。", {
-        variant: "warning",
-      });
-
-      return;
-    }
-
-    const prompt = formatReviewFeedbackPrompt(activeReview, drafts, trimmedGeneral);
-
-    composer.insertText(prompt);
-    await composer.focus();
-    toast.show("已将汇总意见填入原对话输入框。", { variant: "success" });
-  }, [activeReview, drafts, globalNote, targetComposers, toast]);
+  const focusGlobalComposer = useCallback(() => {
+    setPinnedComposer({ kind: "global" });
+    setTimeout(() => {
+      pinnedInputRef.current?.focus();
+    }, 16);
+  }, []);
 
   const sendAllFeedback = useCallback(async () => {
     if (activeReview === undefined) {
@@ -1014,7 +1017,7 @@ export function AiReviewPanel({
     const ok = await sendItemsToAgent(latest, readyDrafts, globalNote);
 
     if (ok) {
-      setGlobalDockOpen(false);
+      setPinnedComposer({ kind: "closed" });
     }
   }, [activeReview, flushPendingDrafts, sendItemsToAgent, globalNote]);
 
@@ -1033,7 +1036,15 @@ export function AiReviewPanel({
         return;
       }
 
-      await sendItemsToAgent(latest, target);
+      const ok = await sendItemsToAgent(latest, target);
+
+      if (ok) {
+        setPinnedComposer((curr) =>
+          curr.kind === "annotation" && curr.annotationId === annotationId
+            ? { kind: "closed" }
+            : curr,
+        );
+      }
     },
     [activeReview, flushPendingDrafts, sendItemsToAgent],
   );
@@ -1441,6 +1452,25 @@ export function AiReviewPanel({
     [theme, fonts],
   );
 
+  const pinnedAnnotation = useMemo(() => {
+    if (pinnedComposer.kind !== "annotation" || activeReview === undefined) {
+      return undefined;
+    }
+
+    return activeReview.annotations.find((ann) => ann.id === pinnedComposer.annotationId);
+  }, [pinnedComposer, activeReview]);
+
+  const pinnedAnnotationDraft =
+    pinnedAnnotation !== undefined ? draftTextOf(pinnedAnnotation.id) : "";
+
+  const replyDockValue = useMemo(
+    () => ({
+      replyingAnnotationId: pinnedAnnotation?.id ?? null,
+      onStartReply: focusAnnotationReply,
+    }),
+    [pinnedAnnotation?.id, focusAnnotationReply],
+  );
+
   const cycleDiffMode = () => {
     setDiffMode((curr) => (curr === "auto" ? "split" : curr === "split" ? "inline" : "auto"));
   };
@@ -1448,6 +1478,14 @@ export function AiReviewPanel({
   useKeys(globalInputId, (event) => {
     if (!shouldSendOnKey(event, enterBehavior)) {
       return false;
+    }
+
+    if (pinnedAnnotation !== undefined) {
+      if (!sending && pinnedAnnotationDraft.trim().length > 0) {
+        void sendSingleAnnotationImmediate(pinnedAnnotation.id);
+      }
+
+      return true;
     }
 
     if (!sending && (drafts.length > 0 || globalNote.trim().length > 0)) {
@@ -1541,32 +1579,20 @@ export function AiReviewPanel({
             </Pressable>
 
             {drafts.length > 0 || globalNote.trim().length > 0 ? (
-              <>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={sending}
-                  style={[styles.toolBtn, sending && styles.disabled]}
-                  onPress={() => {
-                    void insertDraftsIntoComposer();
-                  }}
-                >
-                  <Text style={styles.toolBtnText}>填入输入框</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={sending}
-                  style={[styles.sendBtn, sending && styles.disabled]}
-                  onPress={() => {
-                    void sendAllFeedback();
-                  }}
-                >
-                  <Icon name="Send" size={12} color={theme.colors.surface0} />
-                  <Text style={styles.sendBtnText}>
-                    发回原对话 (
-                    {String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})
-                  </Text>
-                </Pressable>
-              </>
+              <Pressable
+                accessibilityRole="button"
+                disabled={sending}
+                style={[styles.sendBtn, sending && styles.disabled]}
+                onPress={() => {
+                  void sendAllFeedback();
+                }}
+              >
+                <Icon name="Send" size={12} color={theme.colors.surface0} />
+                <Text style={styles.sendBtnText}>
+                  发回原对话 (
+                  {String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})
+                </Text>
+              </Pressable>
             ) : null}
 
             <Pressable
@@ -1791,7 +1817,8 @@ export function AiReviewPanel({
                 }}
                 theme={theme}
               />
-              <SectionDiffView
+              <ReplyDockContext value={replyDockValue}>
+                <SectionDiffView
                 workspaceDirectory={workspaceDirectory}
                 review={activeReview}
                 section={activeSection}
@@ -1858,17 +1885,140 @@ export function AiReviewPanel({
                 }}
                 theme={theme}
               />
+              </ReplyDockContext>
             </View>
           )}
 
-          {globalDockOpen ? (
+          {pinnedAnnotation !== undefined ? (
+            <View
+              style={[
+                styles.globalDock,
+                { borderTopWidth: 2, borderColor: theme.colors.accent },
+              ]}
+            >
+              <View style={styles.globalMetaRow}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                  <Icon name="MessageSquare" size={13} color={theme.colors.accent} />
+                  <Text
+                    style={[styles.globalLabel, { color: theme.colors.accent, flexShrink: 0 }]}
+                  >
+                    回复{pinnedAnnotation.order !== undefined ? ` #${String(pinnedAnnotation.order)}` : ""}
+                  </Text>
+                  <Text
+                    style={[styles.globalLabel, { color: theme.colors.foreground, flex: 1 }]}
+                    numberOfLines={1}
+                  >
+                    {pinnedAnnotation.title ?? pinnedAnnotation.path} ·{" "}
+                    {formatLineRange(
+                      pinnedAnnotation.startLine,
+                      pinnedAnnotation.endLine,
+                      pinnedAnnotation.side,
+                    )}
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setActiveTab(pinnedAnnotation.sectionId);
+                    setSelectedFile(null);
+                    setActiveAnnotationId(pinnedAnnotation.id);
+                    scrollNonceRef.current += 1;
+                    setScrollRequest({
+                      key: `ann:${pinnedAnnotation.id}`,
+                      path: pinnedAnnotation.path,
+                      nonce: scrollNonceRef.current,
+                    });
+                  }}
+                >
+                  <Text style={styles.globalCollapseText}>定位卡片</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={focusGlobalComposer}
+                >
+                  <Text style={styles.globalCollapseText}>切到全局</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setPinnedComposer({ kind: "closed" });
+                  }}
+                >
+                  <Text style={styles.globalCollapseText}>收起</Text>
+                </Pressable>
+              </View>
+              <View style={styles.globalDockRow}>
+                <View nativeID={globalInputId} style={styles.globalInputWrap}>
+                  <TextInput
+                    ref={pinnedInputRef}
+                    multiline
+                    autoFocus
+                    value={pinnedAnnotationDraft}
+                    onChangeText={(text) => {
+                      handleChangeDraftText(pinnedAnnotation.id, text);
+                    }}
+                    style={[styles.globalInput, { borderColor: theme.colors.accent }]}
+                    placeholder={
+                      enterBehavior === "send"
+                        ? "输入回复（已固定在页面底部，可自由往上翻看 AI 解释与代码），Enter 立即发送，Shift+Enter 换行…"
+                        : "输入回复（已固定在页面底部，可自由往上翻看），Enter 换行，Ctrl/⌘+Enter 立即发送…"
+                    }
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                  />
+                </View>
+                <View style={styles.globalActions}>
+                  {pinnedAnnotationDraft.trim().length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={sending}
+                      style={[styles.toolBtn, sending && styles.disabled]}
+                      onPress={() => {
+                        handleChangeDraftText(pinnedAnnotation.id, "");
+                      }}
+                    >
+                      <Text style={styles.toolBtnText}>清空</Text>
+                    </Pressable>
+                  ) : null}
+                  {drafts.length > 1 || globalNote.trim().length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={sending}
+                      style={[styles.toolBtn, sending && styles.disabled]}
+                      onPress={() => {
+                        void sendAllFeedback();
+                      }}
+                    >
+                      <Text style={styles.toolBtnText}>
+                        全部发送 (
+                        {String(drafts.length + (globalNote.trim().length > 0 ? 1 : 0))})
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={sending || pinnedAnnotationDraft.trim().length === 0}
+                    style={[
+                      styles.sendBtn,
+                      (sending || pinnedAnnotationDraft.trim().length === 0) && styles.disabled,
+                    ]}
+                    onPress={() => {
+                      void sendSingleAnnotationImmediate(pinnedAnnotation.id);
+                    }}
+                  >
+                    <Icon name="Send" size={12} color={theme.colors.surface0} />
+                    <Text style={styles.sendBtnText}>立即发送</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : pinnedComposer.kind === "global" ? (
             <View style={styles.globalDock}>
               <View style={styles.globalMetaRow}>
                 <Pressable
                   accessibilityRole="button"
                   style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1, minWidth: 0 }}
                   onPress={() => {
-                    setGlobalDockOpen(false);
+                    setPinnedComposer({ kind: "closed" });
                   }}
                 >
                   <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
@@ -1886,7 +2036,7 @@ export function AiReviewPanel({
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => {
-                    setGlobalDockOpen(false);
+                    setPinnedComposer({ kind: "closed" });
                   }}
                 >
                   <Text style={styles.globalCollapseText}>收起</Text>
@@ -1895,6 +2045,7 @@ export function AiReviewPanel({
               <View style={styles.globalDockRow}>
                 <View nativeID={globalInputId} style={styles.globalInputWrap}>
                   <TextInput
+                    ref={pinnedInputRef}
                     multiline
                     autoFocus
                     value={globalNote}
@@ -1902,27 +2053,13 @@ export function AiReviewPanel({
                     style={styles.globalInput}
                     placeholder={
                       enterBehavior === "send"
-                        ? "输入全局意见，Enter 打包发回原对话，Shift+Enter 换行…"
-                        : "输入全局意见，Enter 换行，Ctrl/⌘+Enter 打包发回原对话…"
+                        ? "输入全局意见，Enter 直接发回原对话，Shift+Enter 换行…"
+                        : "输入全局意见，Enter 换行，Ctrl/⌘+Enter 直接发回原对话…"
                     }
                     placeholderTextColor={theme.colors.foregroundMuted}
                   />
                 </View>
                 <View style={styles.globalActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
-                    style={[
-                      styles.toolBtn,
-                      (sending || (drafts.length === 0 && globalNote.trim().length === 0)) &&
-                        styles.disabled,
-                    ]}
-                    onPress={() => {
-                      void insertDraftsIntoComposer();
-                    }}
-                  >
-                    <Text style={styles.toolBtnText}>填入输入框</Text>
-                  </Pressable>
                   <Pressable
                     accessibilityRole="button"
                     disabled={sending || (drafts.length === 0 && globalNote.trim().length === 0)}
@@ -1951,9 +2088,7 @@ export function AiReviewPanel({
               <Pressable
                 accessibilityRole="button"
                 style={styles.globalToggleBtn}
-                onPress={() => {
-                  setGlobalDockOpen(true);
-                }}
+                onPress={focusGlobalComposer}
               >
                 <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
                 <Icon
@@ -1984,16 +2119,6 @@ export function AiReviewPanel({
               ) : null}
               {drafts.length > 0 || globalNote.trim().length > 0 ? (
                 <View style={styles.globalActions}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={sending}
-                    style={[styles.toolBtn, sending && styles.disabled]}
-                    onPress={() => {
-                      void insertDraftsIntoComposer();
-                    }}
-                  >
-                    <Text style={styles.toolBtnText}>填入输入框</Text>
-                  </Pressable>
                   <Pressable
                     accessibilityRole="button"
                     disabled={sending}

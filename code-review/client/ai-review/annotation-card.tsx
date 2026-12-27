@@ -29,6 +29,16 @@ import {
 export const EnterBehaviorContext = createContext<EnterBehavior>("send");
 export const ScrollContainerIdContext = createContext<string | null>(null);
 
+export interface ReplyDockState {
+  replyingAnnotationId: string | null;
+  onStartReply: (annotationId: string) => void;
+}
+
+export const ReplyDockContext = createContext<ReplyDockState>({
+  replyingAnnotationId: null,
+  onStartReply: () => {},
+});
+
 function useEnsureBoxInView(boxId: string): () => void {
   const scrollContainerId = useContext(ScrollContainerIdContext);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -182,11 +192,8 @@ export function AnnotationCard({
   theme,
 }: AnnotationCardProps): ReactElement {
   const fonts = useContext(FontSizesContext);
-  const enterBehavior = useContext(EnterBehaviorContext);
-  const replyInputId = useId();
-  const composerBoxId = useId();
-  const ensureComposerInView = useEnsureBoxInView(composerBoxId);
-  const [focused, setFocused] = useState(false);
+  const { replyingAnnotationId, onStartReply } = useContext(ReplyDockContext);
+  const isReplying = replyingAnnotationId === annotation.id;
   const [showEarlierReplies, setShowEarlierReplies] = useState(false);
   const [collapsed, setCollapsed] = useState(
     annotation.resolved && !hasUnreadUpdate && draftText.trim().length === 0,
@@ -399,20 +406,33 @@ export function AnnotationCard({
           color: theme.colors.foregroundMuted,
         },
         composer: { gap: 6, paddingTop: 4 },
-        input: {
-          minHeight: 38,
-          paddingHorizontal: 8,
-          paddingVertical: 6,
+        replyTrigger: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 6,
+          paddingHorizontal: 9,
+          paddingVertical: 7,
           borderWidth: 1,
           borderRadius: 6,
-          borderColor: focused
+          borderColor: isReplying
             ? theme.colors.accent
             : hasDraft
-              ? (tintOf(processColor(theme.colors.statusWarning), 0.6) ?? theme.colors.border)
+              ? (tintOf(processColor(theme.colors.statusWarning), 0.65) ?? theme.colors.border)
               : theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-          color: theme.colors.foreground,
+          backgroundColor: isReplying
+            ? (tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface0)
+            : theme.colors.surface0,
+        },
+        replyTriggerText: {
+          flex: 1,
+          minWidth: 0,
           fontSize: fonts.commentText,
+          color: hasDraft ? theme.colors.foreground : theme.colors.foregroundMuted,
+        },
+        replyTriggerActiveHint: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
         },
         composerFooter: {
           flexDirection: "row",
@@ -423,7 +443,11 @@ export function AnnotationCard({
         },
         statusHint: {
           fontSize: fonts.small,
-          color: hasDraft ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+          color: isReplying
+            ? theme.colors.accent
+            : hasDraft
+              ? theme.colors.statusWarning
+              : theme.colors.foregroundMuted,
         },
         composerBtns: {
           flexDirection: "row",
@@ -446,7 +470,17 @@ export function AnnotationCard({
         },
         disabled: { opacity: 0.45 },
       }),
-    [theme, fonts, accent, highlighted, hasUnreadUpdate, focused, hasDraft, annotation.resolved, collapsed],
+    [
+      theme,
+      fonts,
+      accent,
+      highlighted,
+      hasUnreadUpdate,
+      isReplying,
+      hasDraft,
+      annotation.resolved,
+      collapsed,
+    ],
   );
 
   async function submitImmediate(): Promise<void> {
@@ -462,18 +496,6 @@ export function AnnotationCard({
       setBusy(false);
     }
   }
-
-  useKeys(replyInputId, (event) => {
-    if (!shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    if (hasDraft && !busy && !sending) {
-      void submitImmediate();
-    }
-
-    return true;
-  });
 
   return (
     <View style={styles.card}>
@@ -613,44 +635,39 @@ export function AnnotationCard({
             </View>
           ) : null}
 
-          <View nativeID={composerBoxId} style={styles.composer}>
-            <View nativeID={replyInputId}>
-              <TextInput
-                multiline
-                value={draftText}
-                onChangeText={onChangeDraftText}
-                onFocus={() => {
-                  setFocused(true);
-                  onSelect();
-                  ensureComposerInView();
-                }}
-                onContentSizeChange={() => {
-                  if (focused) {
-                    ensureComposerInView();
-                  }
-                }}
-                onBlur={() => {
-                  setFocused(false);
-                }}
-                style={styles.input}
-                placeholder={
-                  enterBehavior === "send"
-                    ? "输入意见，Enter 立即发送，Shift+Enter 换行（留着也可随全局一起发）…"
-                    : "输入意见，Enter 换行，Ctrl/⌘+Enter 立即发送（留着也可随全局一起发）…"
-                }
-                placeholderTextColor={theme.colors.foregroundMuted}
+          <View style={styles.composer}>
+            <Pressable
+              accessibilityRole="button"
+              style={styles.replyTrigger}
+              onPress={() => {
+                onSelect();
+                onStartReply(annotation.id);
+              }}
+            >
+              <Icon
+                name="MessageSquare"
+                size={13}
+                color={isReplying ? theme.colors.accent : theme.colors.foregroundMuted}
               />
-            </View>
-            <View style={styles.composerFooter}>
-              <Text style={styles.statusHint}>
+              <Text style={styles.replyTriggerText} numberOfLines={hasDraft ? 3 : 1}>
                 {hasDraft
-                  ? savingDraft
-                    ? "准备发送…"
-                    : "已填写 · 将随全局一起发送"
-                  : "填好后可随全局一起发"}
+                  ? draftText
+                  : isReplying
+                    ? "正在下方固定回复框中输入（可自由上下翻看）…"
+                    : "点击输入意见（将固定在页面底部，方便上下翻看）…"}
               </Text>
-              <View style={styles.composerBtns}>
-                {hasDraft ? (
+              {isReplying ? <Text style={styles.replyTriggerActiveHint}>输入中</Text> : null}
+            </Pressable>
+            {hasDraft ? (
+              <View style={styles.composerFooter}>
+                <Text style={styles.statusHint}>
+                  {savingDraft
+                    ? "准备发送…"
+                    : isReplying
+                      ? "正在下方固定框编辑 · 可随时直接发送"
+                      : "已填写 · 点上方继续编辑，或直接发送"}
+                </Text>
+                <View style={styles.composerBtns}>
                   <Pressable
                     accessibilityRole="button"
                     disabled={busy || sending}
@@ -660,20 +677,20 @@ export function AnnotationCard({
                   >
                     <Text style={styles.mutedBtnText}>清空</Text>
                   </Pressable>
-                ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy || sending || !hasDraft}
-                  style={[styles.primaryBtn, (busy || sending || !hasDraft) && styles.disabled]}
-                  onPress={() => {
-                    void submitImmediate();
-                  }}
-                >
-                  <Icon name="Send" size={12} color={theme.colors.surface0} />
-                  <Text style={styles.primaryBtnText}>立即发送</Text>
-                </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy || sending}
+                    style={[styles.primaryBtn, (busy || sending) && styles.disabled]}
+                    onPress={() => {
+                      void submitImmediate();
+                    }}
+                  >
+                    <Icon name="Send" size={12} color={theme.colors.surface0} />
+                    <Text style={styles.primaryBtnText}>立即发送</Text>
+                  </Pressable>
+                </View>
               </View>
-            </View>
+            ) : null}
           </View>
         </>
       )}

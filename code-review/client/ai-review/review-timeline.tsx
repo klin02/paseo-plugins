@@ -440,6 +440,15 @@ export function registerReviewTimeline(
   const cleanups: (() => void)[] = [];
 
   cleanups.push(
+    client.addTimelineRenderer({
+      kind: "code-review-feedback",
+      version: 1,
+      schema: feedbackSchema,
+      Component: makeFeedbackRenderer(onOpenPanel),
+    }),
+  );
+
+  cleanups.push(
     client.addTimelineTransformer({
       id: "code-review-feedback-fold",
       query: { itemType: "user_message" },
@@ -471,10 +480,10 @@ export function registerReviewTimeline(
 
   cleanups.push(
     client.addTimelineRenderer({
-      kind: "code-review-feedback",
+      kind: "code-review-reply",
       version: 1,
-      schema: feedbackSchema,
-      Component: makeFeedbackRenderer(onOpenPanel),
+      schema: assistantReplySchema,
+      Component: makeAssistantReplyRenderer(onOpenPanel),
     }),
   );
 
@@ -509,10 +518,10 @@ export function registerReviewTimeline(
 
   cleanups.push(
     client.addTimelineRenderer({
-      kind: "code-review-reply",
+      kind: "code-review-tool",
       version: 1,
-      schema: assistantReplySchema,
-      Component: makeAssistantReplyRenderer(onOpenPanel),
+      schema: toolCallSchema,
+      Component: makeToolCallRenderer(onOpenPanel),
     }),
   );
 
@@ -549,15 +558,6 @@ export function registerReviewTimeline(
           ],
         };
       },
-    }),
-  );
-
-  cleanups.push(
-    client.addTimelineRenderer({
-      kind: "code-review-tool",
-      version: 1,
-      schema: toolCallSchema,
-      Component: makeToolCallRenderer(onOpenPanel),
     }),
   );
 

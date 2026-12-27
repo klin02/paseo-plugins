@@ -318,6 +318,14 @@ describe("timeline folding parsers", () => {
     expect(upd?.tool).toBe("update");
     expect(upd?.summary).toBe("1 条答复 · 1 条全局答复");
 
+    const titledUpd = summarizeReviewToolCall({
+      name: "Code review update",
+      status: "completed",
+      detail: { type: "unknown", input: { aiReplies: [{}] }, output: "Updated" },
+    });
+
+    expect(titledUpd?.tool).toBe("update");
+
     expect(
       summarizeReviewToolCall({ name: "run_command", status: "completed", detail: {} }),
     ).toBeNull();
