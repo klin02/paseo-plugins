@@ -687,8 +687,8 @@ export function AnnotationCard({
                 style={styles.input}
                 placeholder={
                   enterBehavior === "send"
-                    ? "输入意见，Enter 立即发送，Shift+Enter 换行（往上翻看时自动保持在页面内）…"
-                    : "输入意见，Enter 换行，Ctrl/⌘+Enter 立即发送（往上翻看时自动保持在页面内）…"
+                    ? "输入意见，Enter 立即发送，Shift+Enter 换行…"
+                    : "输入意见，Enter 换行，Ctrl/⌘+Enter 立即发送…"
                 }
                 placeholderTextColor={theme.colors.foregroundMuted}
               />
@@ -698,24 +698,10 @@ export function AnnotationCard({
                 {hasDraft
                   ? savingDraft
                     ? "准备发送…"
-                    : isSticky
-                      ? "已吸附视口 · 可往上翻看内容"
-                      : "已填写 · 将随全局一起发送"
-                  : isSticky
-                    ? "往上翻看 AI 回复时保持可见"
-                    : "填好后可直接发或随全局发"}
+                    : "已填写 · 将随全局一起发送"
+                  : ""}
               </Text>
               <View style={styles.composerBtns}>
-                {isSticky && !focused ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      onActivateReply(null);
-                    }}
-                  >
-                    <Text style={styles.mutedBtnText}>取消跟随</Text>
-                  </Pressable>
-                ) : null}
                 {hasDraft ? (
                   <Pressable
                     accessibilityRole="button"
