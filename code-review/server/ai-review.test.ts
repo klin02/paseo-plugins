@@ -202,11 +202,28 @@ describe("discoverWorkspaceGitRepos", () => {
     expect(explicit.repos[0]?.label).toBe("XiangShan#7260");
     expect(explicit.repos[0]?.relativePath).toBe("worktrees/active-layer");
     expect(explicit.repos[0]?.branch).toBe("feat/layers");
-    expect(explicit.repos[0]?.pickedHead).toBe("refs/heads/feat/layers");
+    // Checked-out branch maps to "worktree" so uncommitted edits + per-commit history both show.
+    expect(explicit.repos[0]?.pickedHead).toBe("worktree");
     expect(explicit.repos[0]?.pickedBase).toBe(`refs/heads/${baseBranch}`);
     expect(explicit.repos[0]?.requestedRefLabel).toBe(`${baseBranch}..feat/layers`);
     expect(explicit.repos[0]?.fromAi).toBe(true);
     expect(explicit.repos[0]?.isWorktree).toBe(true);
+
+    // Asking for a different (non-checked-out) branch on repoA resolves to refs/heads/<branch>.
+    const otherBranch = await discoverWorkspaceGitRepos({
+      workspaceDirectory: parent,
+      targets: [
+        {
+          label: "XiangShan branch ref",
+          directory: "XiangShan",
+          branch: "feat/layers",
+          baseBranch,
+        },
+      ],
+      scanWorkspace: false,
+    });
+
+    expect(otherBranch.repos[0]?.pickedHead).toBe("refs/heads/feat/layers");
 
     // 2. Workspace scan finds top-level XiangShan and skips worktrees/old-run
     const scanned = await discoverWorkspaceGitRepos({

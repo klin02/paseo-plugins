@@ -658,8 +658,14 @@ async function inspectGitTarget(
             : reqParts[0]
           : undefined;
 
+    // When the requested branch is the exact branch currently checked out in this worktree, keep
+    // `pickedHead: "worktree"` so Better Diff shows both uncommitted changes and every commit on
+    // the branch (identical to the live worktree state used by AI Review).
+    const effectivePickedHead =
+      pickedHead === `refs/heads/${branch}` ? "worktree" : pickedHead;
+
     const realDir = await realpath(repoDir).catch(() => repoDir);
-    const id = `${realDir}|${pickedBase ?? ""}|${pickedHead ?? ""}`;
+    const id = `${realDir}|${pickedBase ?? ""}|${effectivePickedHead ?? ""}`;
 
     return {
       id,
@@ -667,7 +673,7 @@ async function inspectGitTarget(
       relativePath,
       directory: repoDir,
       branch,
-      ...(pickedHead !== undefined ? { pickedHead } : {}),
+      ...(effectivePickedHead !== undefined ? { pickedHead: effectivePickedHead } : {}),
       ...(pickedBase !== undefined ? { pickedBase } : {}),
       ...(requestedRefLabel !== undefined ? { requestedRefLabel } : {}),
       ...(target.fromAi === true ? { fromAi: true } : {}),

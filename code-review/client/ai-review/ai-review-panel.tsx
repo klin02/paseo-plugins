@@ -540,6 +540,7 @@ export function AiReviewPanel({
   const [explanationPlacement, setExplanationPlacement] = useState<ExplanationPlacement>("beside");
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
   const [globalDockOpen, setGlobalDockOpen] = useState(false);
+  const [updateBannerExpanded, setUpdateBannerExpanded] = useState<boolean | null>(null);
   const globalInputRef = useRef<NativeTextInput>(null);
   const [activeReplyAnnotationId, setActiveReplyAnnotationId] = useState<string | null>(null);
   const [globalNote, setGlobalNote] = useState("");
@@ -962,6 +963,7 @@ export function AiReviewPanel({
     setNewAgentReplyAnnotationIds(new Set());
     setUnreadGlobal(false);
     setUnreadDiffBySection(new Map());
+    setUpdateBannerExpanded(null);
   }, []);
 
   const resolveTargetAgentId = useCallback(
@@ -1174,23 +1176,26 @@ export function AiReviewPanel({
     [activeReview, flushPendingDrafts, sendItemsToAgent],
   );
 
-  // Build clickable chips for the top live-update notification banner.
+  // Build compact clickable chips for the top live-update notification banner (no PR/section prefix).
   const unreadChips = useMemo(() => {
     if (activeReview === undefined) {
       return [];
     }
 
-    const sectionById = new Map(activeReview.sections.map((s) => [s.id, s] as const));
     const chips: {
       key: string;
+      kind: "global" | "reply" | "annotation" | "diff";
       label: string;
+      badge?: string | undefined;
       onPress: () => void;
     }[] = [];
 
     if (unreadGlobal) {
       chips.push({
         key: "global",
-        label: "全局说明 · 有新更新",
+        kind: "global",
+        label: "全局说明",
+        badge: "更新",
         onPress: () => {
           setUnreadGlobal(false);
           setGlobalSummaryOpen(true);
@@ -1205,13 +1210,15 @@ export function AiReviewPanel({
         continue;
       }
 
-      const sec = sectionById.get(ann.sectionId);
       const fileShort = ann.path.split("/").at(-1) ?? ann.path;
-      const kindLabel = newAgentReplyAnnotationIds.has(ann.id) ? "AI 有新回复" : "AI 已更新";
+      const isReply = newAgentReplyAnnotationIds.has(ann.id);
+      const stepPrefix = ann.order !== undefined ? `#${String(ann.order)} ` : "";
 
       chips.push({
         key: `ann:${ann.id}`,
-        label: `${sec?.label ?? ann.sectionId} · ${fileShort} (${kindLabel})`,
+        kind: isReply ? "reply" : "annotation",
+        label: `${stepPrefix}${fileShort}`,
+        badge: isReply ? "新回复" : "意见更新",
         onPress: () => {
           clearAnnotationUnread(ann.id);
           setActiveTab(ann.sectionId);
@@ -1228,14 +1235,13 @@ export function AiReviewPanel({
     }
 
     for (const [sectionId, paths] of unreadDiffBySection) {
-      const sec = sectionById.get(sectionId);
-
       for (const path of paths) {
         const fileShort = path.split("/").at(-1) ?? path;
 
         chips.push({
           key: `diff:${sectionId}:${path}`,
-          label: `${sec?.label ?? sectionId} · ${fileShort} (代码已更新)`,
+          kind: "diff",
+          label: fileShort,
           onPress: () => {
             clearFileDiffUnread(sectionId, path);
             setActiveTab(sectionId);
@@ -1255,6 +1261,9 @@ export function AiReviewPanel({
     clearAnnotationUnread,
     clearFileDiffUnread,
   ]);
+
+  const isUpdateBannerOpen =
+    updateBannerExpanded !== null ? updateBannerExpanded : unreadChips.length <= 6;
 
   const styles = useMemo(
     () =>
@@ -1424,27 +1433,52 @@ export function AiReviewPanel({
           color: theme.colors.statusSuccess,
         },
         updateBanner: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 6,
-          paddingHorizontal: 12,
-          paddingVertical: 6,
+          gap: 5,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
           borderBottomWidth: 1,
           borderColor:
             tintOf(processColor(theme.colors.statusSuccess), 0.4) ?? theme.colors.border,
           backgroundColor:
             tintOf(processColor(theme.colors.statusSuccess), 0.1) ?? theme.colors.surface1,
         },
+        updateBannerBar: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        updateToggleBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          flexShrink: 0,
+        },
         updateBannerTitle: {
           fontSize: fonts.small,
           fontWeight: "700",
           color: theme.colors.statusSuccess,
         },
+        updateChipInlineRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+        },
+        updateChipWrapBox: {
+          maxHeight: 104,
+        },
+        updateChipWrap: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 5,
+        },
         updateChip: {
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 12,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 10,
           borderWidth: 1,
           borderColor:
             tintOf(processColor(theme.colors.statusSuccess), 0.45) ?? theme.colors.border,
@@ -1454,6 +1488,16 @@ export function AiReviewPanel({
           fontSize: fonts.small,
           fontWeight: "600",
           color: theme.colors.foreground,
+        },
+        updateChipTag: {
+          fontSize: Math.max(10, fonts.small - 1),
+          fontWeight: "700",
+          color: theme.colors.statusSuccess,
+        },
+        updateActionText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          flexShrink: 0,
         },
         emptyWrap: {
           flex: 1,
@@ -1887,23 +1931,106 @@ export function AiReviewPanel({
 
           {unreadChips.length > 0 ? (
             <View style={styles.updateBanner}>
-              <Text style={styles.updateBannerTitle}>
-                有 {String(unreadChips.length)} 处新更新:
-              </Text>
-              {unreadChips.map((chip) => (
+              <View style={styles.updateBannerBar}>
                 <Pressable
-                  key={chip.key}
                   accessibilityRole="button"
-                  style={styles.updateChip}
-                  onPress={chip.onPress}
+                  style={styles.updateToggleBtn}
+                  onPress={() => {
+                    setUpdateBannerExpanded(!isUpdateBannerOpen);
+                  }}
                 >
-                  <Text style={styles.updateChipText}>{chip.label}</Text>
+                  <Icon
+                    name={isUpdateBannerOpen ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.statusSuccess}
+                  />
+                  <Text style={styles.updateBannerTitle}>
+                    {String(unreadChips.length)} 处更新
+                  </Text>
                 </Pressable>
-              ))}
-              <View style={styles.spacer} />
-              <Pressable accessibilityRole="button" onPress={clearAllUnread}>
-                <Text style={styles.sourceText}>全部标为已读</Text>
-              </Pressable>
+
+                {!isUpdateBannerOpen ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
+                    <View style={styles.updateChipInlineRow}>
+                      {unreadChips.map((chip) => (
+                        <Pressable
+                          key={chip.key}
+                          accessibilityRole="button"
+                          style={styles.updateChip}
+                          onPress={chip.onPress}
+                        >
+                          <Icon
+                            name={chip.kind === "diff" ? "FileText" : "MessageSquare"}
+                            size={11}
+                            color={
+                              chip.kind === "diff"
+                                ? theme.colors.foregroundMuted
+                                : theme.colors.statusSuccess
+                            }
+                          />
+                          <Text style={styles.updateChipText} numberOfLines={1}>
+                            {chip.label}
+                          </Text>
+                          {chip.badge !== undefined ? (
+                            <Text style={styles.updateChipTag}>{chip.badge}</Text>
+                          ) : null}
+                        </Pressable>
+                      ))}
+                    </View>
+                  </ScrollView>
+                ) : (
+                  <View style={styles.spacer} />
+                )}
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setUpdateBannerExpanded(!isUpdateBannerOpen);
+                  }}
+                >
+                  <Text style={styles.updateActionText}>
+                    {isUpdateBannerOpen ? "收起" : "展开"}
+                  </Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" onPress={clearAllUnread}>
+                  <Text style={styles.updateActionText}>全部已读</Text>
+                </Pressable>
+              </View>
+
+              {isUpdateBannerOpen ? (
+                <ScrollView style={styles.updateChipWrapBox}>
+                  <View style={styles.updateChipWrap}>
+                    {unreadChips.map((chip) => (
+                      <Pressable
+                        key={chip.key}
+                        accessibilityRole="button"
+                        style={styles.updateChip}
+                        onPress={chip.onPress}
+                      >
+                        <Icon
+                          name={chip.kind === "diff" ? "FileText" : "MessageSquare"}
+                          size={11}
+                          color={
+                            chip.kind === "diff"
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.statusSuccess
+                          }
+                        />
+                        <Text style={styles.updateChipText} numberOfLines={1}>
+                          {chip.label}
+                        </Text>
+                        {chip.badge !== undefined ? (
+                          <Text style={styles.updateChipTag}>{chip.badge}</Text>
+                        ) : null}
+                      </Pressable>
+                    ))}
+                  </View>
+                </ScrollView>
+              ) : null}
             </View>
           ) : null}
 

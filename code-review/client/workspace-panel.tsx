@@ -85,23 +85,24 @@ function scopedTabForTarget(
   const byDir: JsonObject = isJsonObject(rawState["gitByDir"]) ? rawState["gitByDir"] : {};
   let initialState = byDir[scopeKey];
 
-  if (initialState === undefined && seed !== undefined) {
+  if (initialState === undefined) {
     const parsedBase =
-      seed.pickedBase !== undefined ? pickable.safeParse(seed.pickedBase) : undefined;
+      seed?.pickedBase !== undefined ? pickable.safeParse(seed.pickedBase) : undefined;
     const parsedHead =
-      seed.pickedHead !== undefined ? pickable.safeParse(seed.pickedHead) : undefined;
+      seed?.pickedHead !== undefined ? pickable.safeParse(seed.pickedHead) : undefined;
     const validBase = parsedBase?.success === true ? parsedBase.data : undefined;
     const validHead = parsedHead?.success === true ? parsedHead.data : undefined;
 
-    if (validBase !== undefined || validHead !== undefined) {
-      initialState = {
-        ...startingTab,
-        ...(validBase !== undefined ? { base: validBase } : {}),
-        ...(validHead !== undefined ? { head: validHead } : {}),
-        sidebarTab: "commits",
-        selected: "commits",
-      };
-    }
+    // Default to the same branch/worktree state as the AI review section with the Commits list
+    // open so individual commits can be inspected right away (Better Diff auto-selects uncommitted
+    // changes if present, or the branch commits when clean).
+    initialState = {
+      ...startingTab,
+      ...(validBase !== undefined ? { base: validBase } : {}),
+      ...(validHead !== undefined ? { head: validHead } : {}),
+      sidebarTab: "commits",
+      ...(validHead !== undefined && validHead !== "worktree" ? { selected: "commits" } : {}),
+    };
   }
 
   return {
