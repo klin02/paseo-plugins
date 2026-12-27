@@ -38,6 +38,7 @@ import { tintOf } from "../tints";
 import { scrollElementToTopInContainer } from "../web";
 import { useWindowFocus } from "../window-events";
 import {
+  ActiveReplyContext,
   AnnotationCard,
   InlineLineCommentComposer,
   LineCommentCard,
@@ -1120,6 +1121,7 @@ export function SectionDiffView({
   theme,
 }: SectionDiffViewProps): ReactElement {
   const fonts = useContext(FontSizesContext);
+  const { onActivateReply } = useContext(ActiveReplyContext);
   const mainScrollId = useId();
   const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1208,7 +1210,7 @@ export function SectionDiffView({
 
   const tryScrollToAnchor = useCallback(
     (target: { key: string; path: string }): boolean => {
-      if (scrollElementToTopInContainer(mainScrollId, `${mainScrollId}__${target.key}`, 16)) {
+      if (scrollElementToTopInContainer(`${mainScrollId}__${target.key}`, 16)) {
         return true;
       }
 
@@ -1311,6 +1313,7 @@ export function SectionDiffView({
   const jumpToGuideItem = useCallback(
     (item: SectionGuideItem) => {
       setActiveGuideKey(item.key);
+      onActivateReply(null);
 
       if (item.kind === "annotation") {
         onClearAnnotationUnread(item.id);
@@ -1334,6 +1337,7 @@ export function SectionDiffView({
       }
     },
     [
+      onActivateReply,
       onClearAnnotationUnread,
       onClearFileDiffUnread,
       onSelectAnnotation,

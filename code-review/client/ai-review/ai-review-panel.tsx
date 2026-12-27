@@ -4,7 +4,15 @@ import { Icon, Loading, Markdown, ScrollView, useToast } from "@getpaseo/plugin/
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View, processColor } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  processColor,
+  type TextInput as NativeTextInput,
+} from "react-native";
 
 import {
   aiReviewDeleteRpc,
@@ -22,6 +30,7 @@ import { useKeys } from "../keyboard";
 import { whileShown } from "../shown";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
+import { readStorageJson, writeStorageJson } from "../web";
 import { ActiveReplyContext, EnterBehaviorContext } from "./annotation-card";
 import {
   categoryMeta,
@@ -47,11 +56,20 @@ export interface AiReviewPanelProps {
   workspaceId: string;
   workspaceDirectory: string;
   hideWhitespace: boolean;
-  onSwitchToLocalGit: (subdir?: string) => void;
+  onSwitchToLocalGit: (subdir?: string, reviewDirs?: readonly string[]) => void;
   theme: PluginTheme;
 }
 
 const OVERVIEW_TAB = "__overview__";
+
+interface PersistedDraftBundle {
+  draftOverrides?: Record<string, string>;
+  globalNote?: string;
+}
+
+function draftStorageKey(workspaceId: string, reviewId: string): string {
+  return `code-review:drafts:v1:${workspaceId}:${reviewId}`;
+}
 
 function GlobalThreadList({
   replies,
@@ -506,15 +524,18 @@ export function AiReviewPanel({
   const [explanationPlacement, setExplanationPlacement] = useState<ExplanationPlacement>("beside");
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
   const [globalDockOpen, setGlobalDockOpen] = useState(false);
+  const globalInputRef = useRef<NativeTextInput>(null);
   const [activeReplyAnnotationId, setActiveReplyAnnotationId] = useState<string | null>(null);
   const [globalNote, setGlobalNote] = useState("");
   const [refreshToken, setRefreshToken] = useState(0);
   const [sending, setSending] = useState(false);
 
-  // Pure client-side draft map: zero RPC/re-render churn while typing; persisted only on send.
+  // Client-side draft map mirrored to client storage per review: zero RPC churn/flicker while
+  // typing, and survives plugin reloads, updates, and tab switches without losing input.
   const [draftOverrides, setDraftOverrides] = useState<Readonly<Record<string, string>>>({});
   const [savingDraftIds, setSavingDraftIds] = useState<ReadonlySet<string>>(() => new Set());
   const draftOverridesRef = useRef<Readonly<Record<string, string>>>({});
+  const hydratedReviewIdRef = useRef<string | null>(null);
 
   draftOverridesRef.current = draftOverrides;
 
@@ -576,6 +597,61 @@ export function AiReviewPanel({
         : activeReview.sections.find((s) => s.id === effectiveTab),
     [activeReview, effectiveTab],
   );
+
+  // Hydrate persisted drafts when a review loads or when switching between reviews.
+  const activeReviewId = activeReview?.id ?? null;
+
+  useEffect(() => {
+    if (activeReviewId === null) {
+      hydratedReviewIdRef.current = null;
+
+      return;
+    }
+
+    if (hydratedReviewIdRef.current === activeReviewId) {
+      return;
+    }
+
+    const stored = readStorageJson<PersistedDraftBundle>(
+      draftStorageKey(workspaceId, activeReviewId),
+    );
+    const nextOverrides: Record<string, string> = {};
+
+    if (stored?.draftOverrides !== undefined && typeof stored.draftOverrides === "object") {
+      for (const [key, value] of Object.entries(stored.draftOverrides)) {
+        if (typeof value === "string" && value.length > 0) {
+          nextOverrides[key] = value;
+        }
+      }
+    }
+
+    hydratedReviewIdRef.current = activeReviewId;
+    setDraftOverrides(nextOverrides);
+    setGlobalNote(typeof stored?.globalNote === "string" ? stored.globalNote : "");
+  }, [workspaceId, activeReviewId]);
+
+  // Persist unsent drafts synchronously to client storage without touching the server or diff view.
+  useEffect(() => {
+    if (activeReviewId === null || hydratedReviewIdRef.current !== activeReviewId) {
+      return;
+    }
+
+    const cleaned: Record<string, string> = {};
+
+    for (const [key, value] of Object.entries(draftOverrides)) {
+      if (value.length > 0) {
+        cleaned[key] = value;
+      }
+    }
+
+    const key = draftStorageKey(workspaceId, activeReviewId);
+
+    if (Object.keys(cleaned).length === 0 && globalNote.length === 0) {
+      writeStorageJson(key, null);
+    } else {
+      writeStorageJson(key, { draftOverrides: cleaned, globalNote });
+    }
+  }, [workspaceId, activeReviewId, draftOverrides, globalNote]);
 
   // Detect live AI updates (new AI replies, updated explanations, new global replies) while user reads.
   useEffect(() => {
@@ -979,6 +1055,8 @@ export function AiReviewPanel({
     if (activeReview === undefined) {
       return;
     }
+
+    globalInputRef.current?.blur();
 
     const latest = (await flushPendingDrafts()) ?? activeReview;
     const readyDrafts = draftItemsOf(latest);
@@ -1470,7 +1548,10 @@ export function AiReviewPanel({
             accessibilityRole="button"
             style={styles.modeBtn}
             onPress={() => {
-              onSwitchToLocalGit(activeSection?.directory);
+              onSwitchToLocalGit(
+                activeSection?.directory ?? activeReview?.sections[0]?.directory,
+                activeReview?.sections.map((s) => s.directory),
+              );
             }}
           >
             <Text style={styles.modeText}>本地 Git</Text>
@@ -1545,7 +1626,13 @@ export function AiReviewPanel({
               accessibilityRole="button"
               style={styles.toolBtn}
               onPress={() => {
-                void deleteReview({ workspaceId, reviewId: activeReview.id }).then(() => {
+                const removedId = activeReview.id;
+
+                void deleteReview({ workspaceId, reviewId: removedId }).then(() => {
+                  writeStorageJson(draftStorageKey(workspaceId, removedId), null);
+                  hydratedReviewIdRef.current = null;
+                  setDraftOverrides({});
+                  setGlobalNote("");
                   setSelectedReviewId(null);
                   setActiveTab(null);
                   setSelectedFile(null);
@@ -1576,7 +1663,7 @@ export function AiReviewPanel({
                   setActiveTab(null);
                   setSelectedFile(null);
                   setActiveAnnotationId(null);
-                  setDraftOverrides({});
+                  setActiveReplyAnnotationId(null);
                   clearAllUnread();
                 }}
               >
@@ -1869,6 +1956,7 @@ export function AiReviewPanel({
               <View style={styles.globalDockRow}>
                 <View nativeID={globalInputId} style={styles.globalInputWrap}>
                   <TextInput
+                    ref={globalInputRef}
                     multiline
                     autoFocus
                     value={globalNote}

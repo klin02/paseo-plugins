@@ -1,11 +1,13 @@
-import { stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 
 import type {
   ReviewSection,
   SectionFileDiff,
+  WorkspaceGitRepo,
+  aiReviewGitReposRpc,
   aiReviewSectionDiffRpc,
 } from "../shared/ai-review";
 import { diffOf } from "./diff";
@@ -491,4 +493,201 @@ export async function readAiReviewSectionDiff({
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+const skippedRepoScanDirs = new Set([
+  "node_modules",
+  "build",
+  "out",
+  "dist",
+  "target",
+  "workloads",
+  "__pycache__",
+]);
+
+async function hasGitMarker(dir: string): Promise<boolean> {
+  try {
+    await stat(join(dir, ".git"));
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function inspectGitRepo(
+  workspaceDirectory: string,
+  repoDir: string,
+): Promise<WorkspaceGitRepo | null> {
+  try {
+    const info = await stat(repoDir);
+
+    if (!info.isDirectory()) {
+      return null;
+    }
+
+    const topOut = (await git(repoDir, "rev-parse", ["--show-toplevel"]))
+      .toString("utf8")
+      .split("\n")[0]
+      ?.trim();
+
+    if (topOut === undefined || topOut.length === 0) {
+      return null;
+    }
+
+    const [realTop, realRepo] = await Promise.all([
+      realpath(resolve(topOut)),
+      realpath(resolve(repoDir)),
+    ]);
+
+    if (realTop !== realRepo) {
+      return null;
+    }
+
+    const [branchBuf, statusBuf, aheadBuf] = await Promise.all([
+      git(repoDir, "rev-parse", ["--abbrev-ref", "HEAD"]).catch(() =>
+        git(repoDir, "rev-parse", ["--short", "HEAD"]).catch(() => Buffer.from("HEAD")),
+      ),
+      git(repoDir, "status", ["--porcelain", "--untracked-files=normal"]).catch(() =>
+        Buffer.from(""),
+      ),
+      git(repoDir, "rev-list", ["--count", "@{u}..HEAD"]).catch(() => Buffer.from("0")),
+    ]);
+
+    const branchTrimmed = branchBuf.toString("utf8").split("\n")[0]?.trim() ?? "";
+    const branch =
+      branchTrimmed === "HEAD"
+        ? (
+            (
+              await git(repoDir, "rev-parse", ["--short", "HEAD"]).catch(() => Buffer.from("HEAD"))
+            )
+              .toString("utf8")
+              .split("\n")[0]
+              ?.trim() ?? "HEAD"
+          )
+        : branchTrimmed || "HEAD";
+
+    // `git(..., "status")` passes `-z`, so porcelain records are NUL-separated (renames use 2 fields).
+    const statusParts = statusBuf.toString("utf8").split("\0");
+    let dirtyCount = 0;
+
+    for (let i = 0; i < statusParts.length; i += 1) {
+      const entry = statusParts[i];
+
+      if (entry === undefined || entry.length < 3) {
+        continue;
+      }
+
+      dirtyCount += 1;
+
+      const x = entry[0];
+      const y = entry[1];
+
+      if (x === "R" || x === "C" || y === "R" || y === "C") {
+        i += 1;
+      }
+    }
+
+    const parsedAhead = Number.parseInt(aheadBuf.toString("utf8").trim(), 10);
+    const aheadCount = Number.isFinite(parsedAhead) && parsedAhead > 0 ? parsedAhead : 0;
+    const normalizedRepoDir = resolve(repoDir);
+    const rel = relative(resolve(workspaceDirectory), normalizedRepoDir).replace(/\\/gu, "/");
+
+    return {
+      relativePath: rel === "" ? "." : rel,
+      directory: normalizedRepoDir,
+      branch,
+      dirtyCount,
+      aheadCount,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function discoverWorkspaceGitRepos({
+  workspaceDirectory,
+  extraDirectories = [],
+}: RpcInput<typeof aiReviewGitReposRpc>): Promise<RpcOutput<typeof aiReviewGitReposRpc>> {
+  const root = resolve(workspaceDirectory);
+  const candidateDirs = new Set<string>();
+
+  if (await hasGitMarker(root)) {
+    candidateDirs.add(root);
+  }
+
+  for (const extra of extraDirectories) {
+    const resolved = resolveSectionDirectory(root, extra);
+
+    if (await hasGitMarker(resolved)) {
+      candidateDirs.add(resolved);
+    }
+  }
+
+  async function scanChildren(dir: string, depth: number): Promise<void> {
+    if (depth > 2 || candidateDirs.size >= 24) {
+      return;
+    }
+
+    let entries;
+
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (candidateDirs.size >= 24) {
+        break;
+      }
+
+      if (
+        !entry.isDirectory() ||
+        entry.name.startsWith(".") ||
+        skippedRepoScanDirs.has(entry.name)
+      ) {
+        continue;
+      }
+
+      const child = join(dir, entry.name);
+
+      if (await hasGitMarker(child)) {
+        candidateDirs.add(child);
+      }
+
+      if (depth < 2) {
+        await scanChildren(child, depth + 1);
+      }
+    }
+  }
+
+  await scanChildren(root, 1);
+
+  const inspected = await Promise.all([...candidateDirs].map((dir) => inspectGitRepo(root, dir)));
+  const seen = new Set<string>();
+  const repos: WorkspaceGitRepo[] = [];
+
+  for (const repo of inspected) {
+    if (repo === null || seen.has(repo.directory)) {
+      continue;
+    }
+
+    seen.add(repo.directory);
+    repos.push(repo);
+  }
+
+  repos.sort((a, b) => {
+    if (a.relativePath === ".") {
+      return -1;
+    }
+
+    if (b.relativePath === ".") {
+      return 1;
+    }
+
+    return a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0;
+  });
+
+  return { repos };
 }

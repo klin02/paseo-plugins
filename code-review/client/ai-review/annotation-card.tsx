@@ -11,7 +11,15 @@ import {
   useRef,
   useState,
 } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View, processColor } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  processColor,
+  type TextInput as NativeTextInput,
+} from "react-native";
 
 import type { LineComment, ReviewAnnotation, ThreadReply } from "../../shared/ai-review";
 import type { EnterBehavior } from "../../shared/settings";
@@ -40,7 +48,6 @@ export const ActiveReplyContext = createContext<ActiveReplyState>({
 });
 
 function useEnsureBoxInView(boxId: string): () => void {
-  const scrollContainerId = useContext(ScrollContainerIdContext);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -53,19 +60,15 @@ function useEnsureBoxInView(boxId: string): () => void {
   );
 
   return useCallback(() => {
-    if (scrollContainerId === null) {
-      return;
-    }
-
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
     }
 
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      scrollElementIntoContainer(scrollContainerId, boxId);
+      scrollElementIntoContainer(boxId);
     }, 16);
-  }, [scrollContainerId, boxId]);
+  }, [boxId]);
 }
 
 export interface AnnotationCardProps {
@@ -197,6 +200,8 @@ export function AnnotationCard({
   const { activeReplyAnnotationId, onActivateReply } = useContext(ActiveReplyContext);
   const replyInputId = useId();
   const composerBoxId = useId();
+  const inputRef = useRef<NativeTextInput>(null);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cardAnchorId =
     scrollContainerId !== null ? `${scrollContainerId}__ann:${annotation.id}` : undefined;
   const ensureComposerInView = useEnsureBoxInView(composerBoxId);
@@ -207,7 +212,16 @@ export function AnnotationCard({
   );
   const prevResolvedRef = useRef(annotation.resolved);
   const [busy, setBusy] = useState(false);
-  const isSticky = !collapsed && (focused || activeReplyAnnotationId === annotation.id);
+  const isSticky = !collapsed && focused && activeReplyAnnotationId === annotation.id;
+
+  useEffect(
+    () => () => {
+      if (blurTimerRef.current !== null) {
+        clearTimeout(blurTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useStuckAtBottom(composerBoxId, isSticky ? 8 : undefined);
 
@@ -504,14 +518,22 @@ export function AnnotationCard({
       return;
     }
 
+    if (blurTimerRef.current !== null) {
+      clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+
+    inputRef.current?.blur();
+    setFocused(false);
+
+    if (activeReplyAnnotationId === annotation.id) {
+      onActivateReply(null);
+    }
+
     setBusy(true);
 
     try {
       await onSendImmediateReply();
-
-      if (activeReplyAnnotationId === annotation.id) {
-        onActivateReply(null);
-      }
     } finally {
       setBusy(false);
     }
@@ -670,10 +692,16 @@ export function AnnotationCard({
           <View nativeID={composerBoxId} style={[styles.composer, isSticky && styles.composerSticky]}>
             <View nativeID={replyInputId}>
               <TextInput
+                ref={inputRef}
                 multiline
                 value={draftText}
                 onChangeText={onChangeDraftText}
                 onFocus={() => {
+                  if (blurTimerRef.current !== null) {
+                    clearTimeout(blurTimerRef.current);
+                    blurTimerRef.current = null;
+                  }
+
                   setFocused(true);
                   onSelect();
                   onActivateReply(annotation.id);
@@ -685,7 +713,19 @@ export function AnnotationCard({
                   }
                 }}
                 onBlur={() => {
-                  setFocused(false);
+                  if (blurTimerRef.current !== null) {
+                    clearTimeout(blurTimerRef.current);
+                  }
+
+                  // Brief grace window so clicking 立即发送/清空 inside the sticky box completes its press.
+                  blurTimerRef.current = setTimeout(() => {
+                    blurTimerRef.current = null;
+                    setFocused(false);
+
+                    if (activeReplyAnnotationId === annotation.id) {
+                      onActivateReply(null);
+                    }
+                  }, 120);
                 }}
                 style={styles.input}
                 placeholder={

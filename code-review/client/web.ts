@@ -41,7 +41,10 @@ interface PageElement {
     readonly width: number;
   };
   querySelectorAll: (selectors: string) => Iterable<PageElement>;
-  scrollIntoView: (options: { block: "center" }) => void;
+  scrollIntoView: (options: {
+    block: "center" | "start" | "nearest";
+    behavior?: "smooth" | "auto";
+  }) => void;
   scrollTo?: (options: { top: number; behavior?: "smooth" | "auto" }) => void;
 }
 
@@ -73,6 +76,14 @@ declare function queueMicrotask(task: () => void): void;
 declare const CSS: { escape: (identifier: string) => string };
 
 declare const navigator: { readonly platform: string };
+
+declare function getComputedStyle(element: PageElement): { readonly overflowY: string };
+
+declare const localStorage: {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem: (key: string) => void;
+};
 
 // Whether the page is on a Mac, whose keys have symbols of their own.
 export function onMac(): boolean {
@@ -196,22 +207,42 @@ export function scrollIntoView(id: string): void {
   }
 }
 
-// Scrolls `container` smoothly so `target` sits `topOffset` px below the container's top edge.
-// Returns true when both elements are present in the DOM and the scroll was dispatched.
-export function scrollElementToTopInContainer(
-  container: string,
-  target: string,
-  topOffset = 16,
-): boolean {
+function findScrollableAncestor(element: PageElement): PageElement | null {
+  let current = element.parentElement;
+
+  while (current !== null && current !== document.body) {
+    const overflowY = getComputedStyle(current).overflowY;
+    const scrollable = overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
+
+    if (scrollable && current.scrollHeight > current.clientHeight + 2) {
+      return current;
+    }
+
+    current = current.parentElement;
+  }
+
+  return null;
+}
+
+// Scrolls the nearest scrollable ancestor smoothly so `target` sits `topOffset` px below its top
+// edge. Returns true when `target` is in the DOM and a scroll was dispatched.
+export function scrollElementToTopInContainer(target: string, topOffset = 16): boolean {
   if (Platform.OS !== "web") {
     return false;
   }
 
-  const scroller = document.querySelector(`#${CSS.escape(container)}`);
-  const element = scroller === null ? null : document.querySelector(`#${CSS.escape(target)}`);
+  const element = document.querySelector(`#${CSS.escape(target)}`);
 
-  if (scroller === null || element === null) {
+  if (element === null) {
     return false;
+  }
+
+  const scroller = findScrollableAncestor(element);
+
+  if (scroller === null) {
+    element.scrollIntoView({ block: "start", behavior: "smooth" });
+
+    return true;
   }
 
   const delta =
@@ -228,10 +259,9 @@ export function scrollElementToTopInContainer(
   return true;
 }
 
-// Scrolls `container` smoothly only when `target` is clipped or too close to the top/bottom edge,
-// leaving breathing room so a focused reply composer and its action buttons stay inside the page.
+// Scrolls the nearest scrollable ancestor smoothly only when `target` is clipped or too close to
+// its top/bottom edge, leaving breathing room so a focused reply composer stays inside the page.
 export function scrollElementIntoContainer(
-  container: string,
   target: string,
   topMargin = 24,
   bottomMargin = 56,
@@ -240,10 +270,15 @@ export function scrollElementIntoContainer(
     return;
   }
 
-  const scroller = document.querySelector(`#${CSS.escape(container)}`);
-  const element = scroller === null ? null : document.querySelector(`#${CSS.escape(target)}`);
+  const element = document.querySelector(`#${CSS.escape(target)}`);
 
-  if (scroller === null || element === null) {
+  if (element === null) {
+    return;
+  }
+
+  const scroller = findScrollableAncestor(element);
+
+  if (scroller === null) {
     return;
   }
 
@@ -288,6 +323,36 @@ export function scrollElementIntoContainer(
     scroller.scrollTo({ top: nextScrollTop, behavior: "smooth" });
   } else {
     scroller.scrollTop = nextScrollTop;
+  }
+}
+
+export function readStorageJson<T>(key: string): T | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+
+  try {
+    const raw = localStorage.getItem(key);
+
+    return raw === null ? null : (JSON.parse(raw) as T);
+  } catch {
+    return null;
+  }
+}
+
+export function writeStorageJson(key: string, value: unknown | null): void {
+  if (Platform.OS !== "web") {
+    return;
+  }
+
+  try {
+    if (value === null) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode failures.
   }
 }
 

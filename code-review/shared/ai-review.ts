@@ -219,3 +219,24 @@ export const aiReviewDeleteRpc = defineRpc({
   }),
   output: z.object({ deleted: z.boolean() }),
 });
+
+export const workspaceGitRepoSchema = z.object({
+  relativePath: z.string(),
+  directory: z.string(),
+  branch: z.string(),
+  dirtyCount: z.number().int().nonnegative(),
+  aheadCount: z.number().int().nonnegative(),
+});
+
+export type WorkspaceGitRepo = z.infer<typeof workspaceGitRepoSchema>;
+
+export const aiReviewGitReposRpc = defineRpc({
+  name: "ai-review.git-repos",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    extraDirectories: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    repos: z.array(workspaceGitRepoSchema),
+  }),
+});

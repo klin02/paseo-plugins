@@ -1,11 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { parseRawUnifiedPatch, readAiReviewSectionDiff } from "./ai-review-diff";
+import {
+  discoverWorkspaceGitRepos,
+  parseRawUnifiedPatch,
+  readAiReviewSectionDiff,
+} from "./ai-review-diff";
 import {
   clearAiReview,
   handleAiReviewMarkSent,
@@ -138,6 +142,42 @@ describe("readAiReviewSectionDiff across multiple subdirectories", () => {
   });
 });
 
+describe("discoverWorkspaceGitRepos", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers nested git sub-repositories and reports branch and dirty counts", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "ai-review-repos-"));
+    dirs.push(parent);
+
+    const repoA = join(parent, "XiangShan");
+    const repoB = join(parent, "XiangShan", "utility");
+
+    initRepo(repoA);
+    writeFileSync(join(repoA, ".gitignore"), "utility/\n");
+    writeFileSync(join(repoA, "README.md"), "a\n");
+    execFileSync("git", ["add", "."], { cwd: repoA });
+    execFileSync("git", ["commit", "-q", "-m", "init a"], { cwd: repoA });
+    writeFileSync(join(repoA, "README.md"), "a changed\n");
+
+    initRepo(repoB);
+    writeFileSync(join(repoB, "Util.scala"), "object U\n");
+    execFileSync("git", ["add", "."], { cwd: repoB });
+    execFileSync("git", ["commit", "-q", "-m", "init b"], { cwd: repoB });
+
+    const { repos } = await discoverWorkspaceGitRepos({ workspaceDirectory: parent });
+
+    expect(repos.map((r) => r.relativePath)).toEqual(["XiangShan", "XiangShan/utility"]);
+    expect(repos[0]?.dirtyCount).toBe(1);
+    expect(repos[1]?.dirtyCount).toBe(0);
+  });
+});
+
 describe("ai-review-store lifecycle", () => {
   const testWorkspace = `test-wks-${String(Date.now())}`;
 
@@ -147,6 +187,8 @@ describe("ai-review-store lifecycle", () => {
     for (const review of listed.reviews) {
       await clearAiReview(testWorkspace, review.id);
     }
+
+    rmSync(join(homedir(), ".paseo", "ai-code-review", `${testWorkspace}.json`), { force: true });
   });
 
   it("publishes, records user replies, marks sent, and preserves threads on AI updates", async () => {
