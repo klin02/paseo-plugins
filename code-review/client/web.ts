@@ -14,9 +14,17 @@ interface PageScrollEvent {
 }
 
 interface PageIntersectionEntry {
+  readonly target: PageElement;
   readonly isIntersecting: boolean;
   readonly intersectionRatio: number;
   readonly intersectionRect: { readonly height: number };
+  readonly boundingClientRect: {
+    readonly top: number;
+    readonly bottom: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly rootBounds: { readonly top: number; readonly bottom: number } | null;
 }
 
 interface PageIntersectionObserver {
@@ -29,6 +37,7 @@ interface PageElement {
   readonly tagName: string;
   readonly isContentEditable: boolean;
   readonly parentElement: PageElement | null;
+  contains: (other: PageElement | null) => boolean;
   closest: (selectors: string) => PageElement | null;
   scrollTop: number;
   readonly scrollHeight: number;
@@ -428,14 +437,53 @@ export function hasVisibleDwellSupport(): boolean {
   return Platform.OS === "web" && typeof IntersectionObserver === "function";
 }
 
-// Fires `onDwell` once `elementId` stays visibly inside `containerId` (or the viewport) for
-// `dwellMs` while the page is visible, so unread reminders clear naturally after the user reads.
+function isDomPageElement(node: unknown): node is PageElement {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    "getBoundingClientRect" in node &&
+    typeof (node as { getBoundingClientRect?: unknown }).getBoundingClientRect === "function" &&
+    "contains" in node &&
+    typeof (node as { contains?: unknown }).contains === "function"
+  );
+}
+
+function resolveDomElement(node: unknown, fallbackId?: string | null): PageElement | null {
+  if (isDomPageElement(node)) {
+    return node;
+  }
+
+  if (
+    typeof node === "object" &&
+    node !== null &&
+    "getScrollableNode" in node &&
+    typeof (node as { getScrollableNode?: unknown }).getScrollableNode === "function"
+  ) {
+    const inner = (node as { getScrollableNode: () => unknown }).getScrollableNode();
+
+    if (isDomPageElement(inner)) {
+      return inner;
+    }
+  }
+
+  if (fallbackId !== undefined && fallbackId !== null && fallbackId.length > 0) {
+    return document.querySelector(`#${CSS.escape(fallbackId)}`);
+  }
+
+  return null;
+}
+
+// Fires `onDwell` once `targetNode`/`elementId` stays visibly inside `rootNode`/`containerId` (or
+// the viewport) for `dwellMs` while the page is visible, so unread reminders clear naturally after
+// the user reads. Direct node refs prevent multi-tab `useId()` collisions.
 export function useVisibleDwell(
   elementId: string | undefined,
   containerId: string | null,
   active: boolean,
   onDwell: (() => void) | undefined,
   dwellMs = 1200,
+  targetNode?: unknown,
+  rootNode?: unknown,
 ): void {
   const latestOnDwell = useLatest(onDwell);
 
@@ -443,20 +491,20 @@ export function useVisibleDwell(
     if (
       Platform.OS !== "web" ||
       !active ||
-      elementId === undefined ||
       typeof IntersectionObserver !== "function"
     ) {
       return () => {};
     }
 
-    const element = document.querySelector(`#${CSS.escape(elementId)}`);
+    const element = resolveDomElement(targetNode, elementId);
 
     if (element === null) {
       return () => {};
     }
 
+    const candidateRoot = resolveDomElement(rootNode, containerId);
     const root =
-      containerId !== null ? document.querySelector(`#${CSS.escape(containerId)}`) : null;
+      candidateRoot !== null && candidateRoot.contains(element) ? candidateRoot : null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let visibleNow = false;
     let fired = false;
@@ -499,6 +547,7 @@ export function useVisibleDwell(
 
         visibleNow =
           entry.isIntersecting &&
+          entry.boundingClientRect.width > 0 &&
           (entry.intersectionRatio >= 0.4 || entry.intersectionRect.height >= 120);
         scheduleIfVisible();
       },
@@ -517,7 +566,137 @@ export function useVisibleDwell(
       observer.disconnect();
       document.removeEventListener("visibilitychange", onVisibility, false);
     };
-  }, [elementId, containerId, active, dwellMs, latestOnDwell]);
+  }, [elementId, containerId, active, dwellMs, targetNode, rootNode, latestOnDwell]);
+}
+
+// Fires `onViewed` once an expanded FileCard has been read to its end: either its bottom edge
+// stays visible in the scroll container for `dwellMs`, or the user scrolls completely past its
+// bottom after seeing the file. Hidden/display:none tabs and unseen below-the-fold files never fire.
+export function useFileViewed(
+  fileNode: unknown,
+  bottomNode: unknown,
+  rootNode: unknown,
+  containerId: string | null,
+  active: boolean,
+  onViewed: (() => void) | undefined,
+  dwellMs = 700,
+): void {
+  const latestOnViewed = useLatest(onViewed);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !active || typeof IntersectionObserver !== "function") {
+      return () => {};
+    }
+
+    const fileElement = resolveDomElement(fileNode);
+    const bottomElement = resolveDomElement(bottomNode);
+
+    if (fileElement === null || bottomElement === null) {
+      return () => {};
+    }
+
+    const candidateRoot = resolveDomElement(rootNode, containerId);
+    const root =
+      candidateRoot !== null && candidateRoot.contains(bottomElement) ? candidateRoot : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let sawFile = false;
+    let bottomVisible = false;
+    let fired = false;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const markViewed = () => {
+      if (fired || document.visibilityState === "hidden") {
+        return;
+      }
+
+      fired = true;
+      clearTimer();
+      latestOnViewed.current?.();
+    };
+
+    const scheduleBottomDwell = () => {
+      if (fired || !bottomVisible || document.visibilityState === "hidden") {
+        clearTimer();
+
+        return;
+      }
+
+      if (timer !== null) {
+        return;
+      }
+
+      timer = setTimeout(() => {
+        timer = null;
+
+        if (!fired && bottomVisible && document.visibilityState !== "hidden") {
+          markViewed();
+        }
+      }, dwellMs);
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.target === fileElement) {
+            if (entry.isIntersecting && entry.boundingClientRect.width > 0) {
+              sawFile = true;
+            }
+
+            continue;
+          }
+
+          if (entry.target !== bottomElement) {
+            continue;
+          }
+
+          const isVisibleLayout = fileElement.getBoundingClientRect().width > 0;
+
+          if (!isVisibleLayout) {
+            bottomVisible = false;
+            clearTimer();
+            continue;
+          }
+
+          if (entry.isIntersecting) {
+            sawFile = true;
+            bottomVisible = true;
+            scheduleBottomDwell();
+          } else {
+            bottomVisible = false;
+            clearTimer();
+
+            // User scrolled past the bottom of this file after seeing it -> finished reading.
+            const rootTop = entry.rootBounds?.top ?? 0;
+
+            if (sawFile && entry.boundingClientRect.bottom <= rootTop + 4) {
+              markViewed();
+            }
+          }
+        }
+      },
+      { root, threshold: [0, 0.01] },
+    );
+
+    const onVisibility = () => {
+      scheduleBottomDwell();
+    };
+
+    observer.observe(fileElement);
+    observer.observe(bottomElement);
+    document.addEventListener("visibilitychange", onVisibility, false);
+
+    return () => {
+      clearTimer();
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility, false);
+    };
+  }, [fileNode, bottomNode, rootNode, containerId, active, dwellMs, latestOnViewed]);
 }
 
 // Has the element with the id stick `bottom` px above the bottom edge of its scroll container while

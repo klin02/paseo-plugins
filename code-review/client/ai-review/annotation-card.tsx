@@ -37,6 +37,7 @@ import {
 
 export const EnterBehaviorContext = createContext<EnterBehavior>("send");
 export const ScrollContainerIdContext = createContext<string | null>(null);
+export const ScrollContainerNodeContext = createContext<unknown>(null);
 
 export interface ActiveReplyState {
   activeReplyAnnotationId: string | null;
@@ -226,7 +227,9 @@ export function AnnotationCard({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const scrollContainerId = useContext(ScrollContainerIdContext);
+  const scrollContainerNode = useContext(ScrollContainerNodeContext);
   const { activeReplyAnnotationId, onActivateReply } = useContext(ActiveReplyContext);
+  const [cardNode, setCardNode] = useState<unknown>(null);
   const [composerBoxId] = useState(() => createUniqueKeyId("cr-composer"));
   const inputRef = useRef<NativeTextInput>(null);
   const isFocusedRef = useRef(false);
@@ -259,7 +262,15 @@ export function AnnotationCard({
   }, [isSticky, ensureComposerInView]);
 
   useStuckAtBottom(composerBoxId, isSticky ? 8 : undefined);
-  useVisibleDwell(cardAnchorId, scrollContainerId, hasUnreadUpdate, onMarkRead, 1200);
+  useVisibleDwell(
+    cardAnchorId,
+    scrollContainerId,
+    hasUnreadUpdate,
+    onMarkRead,
+    900,
+    cardNode,
+    scrollContainerNode,
+  );
 
   useEffect(() => {
     if (hasUnreadUpdate) {
@@ -592,7 +603,7 @@ export function AnnotationCard({
   }
 
   return (
-    <View nativeID={cardAnchorId} style={styles.card}>
+    <View ref={setCardNode} nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.headerRow}>
         <Pressable
           accessibilityRole="button"
@@ -878,6 +889,8 @@ export function LineCommentCard({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const scrollContainerId = useContext(ScrollContainerIdContext);
+  const scrollContainerNode = useContext(ScrollContainerNodeContext);
+  const [cardNode, setCardNode] = useState<unknown>(null);
   const [editBoxId] = useState(() => createUniqueKeyId("cr-edit-box"));
   const [replyBoxId] = useState(() => createUniqueKeyId("cr-reply-box"));
   const replyInputRef = useRef<NativeTextInput>(null);
@@ -897,7 +910,15 @@ export function LineCommentCard({
   const [collapsed, setCollapsed] = useState(isResolved && !hasUnreadUpdate && !hasDraft);
   const prevResolvedRef = useRef(isResolved);
 
-  useVisibleDwell(cardAnchorId, scrollContainerId, hasUnreadUpdate, onMarkRead, 1200);
+  useVisibleDwell(
+    cardAnchorId,
+    scrollContainerId,
+    hasUnreadUpdate,
+    onMarkRead,
+    900,
+    cardNode,
+    scrollContainerNode,
+  );
 
   useEffect(() => {
     if (hasUnreadUpdate) {
@@ -1131,7 +1152,7 @@ export function LineCommentCard({
   );
 
   return (
-    <View nativeID={cardAnchorId} style={styles.card}>
+    <View ref={setCardNode} nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.head}>
         <Pressable
           accessibilityRole="button"

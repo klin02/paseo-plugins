@@ -3,7 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactElement } from "react";
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -38,6 +38,7 @@ import {
 } from "../diff-styles";
 import type { FoundRange } from "../find";
 import { FontSizesContext } from "../fonts";
+import { createUniqueKeyId } from "../keyboard";
 import { lineKey, numberLines } from "../lines";
 import type { NumberedLine } from "../lines";
 import { Separator } from "../separator";
@@ -49,7 +50,7 @@ import {
   scrollElementToTopInContainer,
   scrollToTop,
   stopScrollAnchoring,
-  useVisibleDwell,
+  useFileViewed,
 } from "../web";
 import { useWindowFocus } from "../window-events";
 import {
@@ -58,6 +59,7 @@ import {
   InlineLineCommentComposer,
   LineCommentCard,
   ScrollContainerIdContext,
+  ScrollContainerNodeContext,
 } from "./annotation-card";
 import {
   buildGitHubFileTree,
@@ -128,6 +130,7 @@ export interface SectionDiffViewProps {
   unreadDiffPaths: ReadonlySet<string>;
   onFilesDiffUpdated: (sectionId: string, paths: readonly string[]) => void;
   onClearFileDiffUnread: (sectionId: string, path: string) => void;
+  onClearFileAllUnread: (sectionId: string, path: string) => void;
   onClearAnnotationUnread: (annotationId: string) => void;
   onClearCommentUnread: (commentId: string) => void;
   refreshToken: number;
@@ -891,11 +894,12 @@ function FileCard({
   unreadCommentIds,
   newAgentReplyCommentIds,
   hasDiffUpdate,
+  hasAnyUnread,
   defaultCollapsed = false,
   forceExpanded = false,
   expandForTarget,
   onExpandLargeFile,
-  onClearDiffUpdate,
+  onFileViewed,
   onClearAnnotationUnread,
   onClearCommentUnread,
   onLayoutFile,
@@ -935,11 +939,12 @@ function FileCard({
   unreadCommentIds: ReadonlySet<string>;
   newAgentReplyCommentIds: ReadonlySet<string>;
   hasDiffUpdate: boolean;
+  hasAnyUnread: boolean;
   defaultCollapsed?: boolean | undefined;
   forceExpanded?: boolean | undefined;
   expandForTarget: boolean;
   onExpandLargeFile: (path: string) => void;
-  onClearDiffUpdate: () => void;
+  onFileViewed: () => void;
   onClearAnnotationUnread: (annotationId: string) => void;
   onClearCommentUnread: (commentId: string) => void;
   onLayoutFile: (path: string, y: number) => void;
@@ -971,11 +976,21 @@ function FileCard({
   const fonts = useContext(FontSizesContext);
   const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const scrollContainerId = useContext(ScrollContainerIdContext);
-  const fileAnchorId = useId();
+  const scrollContainerNode = useContext(ScrollContainerNodeContext);
+  const [fileNode, setFileNode] = useState<unknown>(null);
+  const [bottomNode, setBottomNode] = useState<unknown>(null);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const fileStatus = useMemo(() => inferFileStatus(file), [file]);
 
-  useVisibleDwell(fileAnchorId, scrollContainerId, hasDiffUpdate, onClearDiffUpdate, 1200);
+  useFileViewed(
+    fileNode,
+    bottomNode,
+    scrollContainerNode,
+    scrollContainerId,
+    !collapsed && hasAnyUnread,
+    onFileViewed,
+    700,
+  );
 
   const isError = "error" in file;
   const serverCollapsedKind = !isError ? file.collapsed : undefined;
@@ -1181,7 +1196,7 @@ function FileCard({
 
   return (
     <View
-      nativeID={fileAnchorId}
+      ref={setFileNode}
       style={styles.card}
       onLayout={({ nativeEvent: { layout: box } }) => {
         onLayoutFile(file.path, box.y);
@@ -1191,8 +1206,8 @@ function FileCard({
         accessibilityRole="button"
         style={styles.header}
         onPress={() => {
-          if (hasDiffUpdate) {
-            onClearDiffUpdate();
+          if (!collapsed && hasAnyUnread) {
+            onFileViewed();
           }
 
           setCollapsed((now) => !now);
@@ -1214,7 +1229,7 @@ function FileCard({
           <Pressable
             accessibilityRole="button"
             style={styles.diffUpdatedPill}
-            onPress={onClearDiffUpdate}
+            onPress={onFileViewed}
           >
             <Text style={styles.diffUpdatedText}>代码已更新 · 点击确认</Text>
           </Pressable>
@@ -1452,6 +1467,7 @@ function FileCard({
               ))}
             </View>
           ) : null}
+          <View ref={setBottomNode} style={{ height: 1 }} />
         </>
       )}
     </View>
@@ -1485,6 +1501,7 @@ export function SectionDiffView({
   unreadDiffPaths,
   onFilesDiffUpdated,
   onClearFileDiffUnread,
+  onClearFileAllUnread,
   onClearAnnotationUnread,
   onClearCommentUnread,
   refreshToken,
@@ -1506,7 +1523,8 @@ export function SectionDiffView({
   const fonts = useContext(FontSizesContext);
   const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const { onActivateReply } = useContext(ActiveReplyContext);
-  const mainScrollId = useId();
+  const [mainScrollId] = useState(() => createUniqueKeyId("cr-scroll"));
+  const [scrollContainerNode, setScrollContainerNode] = useState<unknown>(null);
   const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
   const readSectionCommits = useRpc(aiReviewSectionCommitsRpc);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1525,9 +1543,17 @@ export function SectionDiffView({
   const [pendingScroll, setPendingScroll] = useState<{ key: string; path: string } | null>(null);
 
   const mainScrollRef = useRef<NativeScrollView>(null);
+  const setMainScrollRef = useCallback((node: NativeScrollView | null) => {
+    mainScrollRef.current = node;
+    setScrollContainerNode(node);
+  }, []);
   const fileOffsetsRef = useRef(new Map<string, number>());
   const anchorOffsetsRef = useRef(new Map<string, { path: string; yInFile: number }>());
   const fileVersionsBySectionRef = useRef(new Map<string, Map<string, string>>());
+  const prevViewedSingleFileRef = useRef<{ sectionId: string; path: string } | null>(null);
+  const clearFileAllUnreadRef = useRef(onClearFileAllUnread);
+
+  clearFileAllUnreadRef.current = onClearFileAllUnread;
 
   const handleExpandLargeFile = useCallback((path: string) => {
     setExpandedLargePaths((curr) => (curr.includes(path) ? curr : [...curr, path]));
@@ -1547,7 +1573,32 @@ export function SectionDiffView({
 
   useEffect(() => {
     fileVersionsBySectionRef.current.clear();
-  }, [review.id]);
+  }, [review.id, hideWhitespace]);
+
+  // When leaving a viewed single file (switching to another file, "All files", or another section),
+  // clear all unread update badges for that file from both sidebar and top update banner.
+  useEffect(() => {
+    const prev = prevViewedSingleFileRef.current;
+
+    if (prev !== null && (prev.sectionId !== section.id || prev.path !== selectedFile)) {
+      onClearFileAllUnread(prev.sectionId, prev.path);
+    }
+
+    prevViewedSingleFileRef.current =
+      selectedFile !== null ? { sectionId: section.id, path: selectedFile } : null;
+  }, [section.id, selectedFile, onClearFileAllUnread]);
+
+  useEffect(
+    () => () => {
+      const prev = prevViewedSingleFileRef.current;
+
+      if (prev !== null) {
+        clearFileAllUnreadRef.current(prev.sectionId, prev.path);
+        prevViewedSingleFileRef.current = null;
+      }
+    },
+    [],
+  );
 
   const sourceKey = useMemo(() => sectionSourceCacheKey(section.source), [section.source]);
   const filesWhitelistKey = useMemo(() => section.files?.join("\0") ?? "", [section.files]);
@@ -2806,8 +2857,8 @@ export function SectionDiffView({
                                   selectedFile === file.path && styles.fileRowActive,
                                 ]}
                                 onPress={() => {
-                                  if (selectedCommit === undefined) {
-                                    onClearFileDiffUnread(section.id, file.path);
+                                  if (selectedCommit === undefined && selectedFile === file.path) {
+                                    onClearFileAllUnread(section.id, file.path);
                                   }
 
                                   onSelectFile(file.path);
@@ -2862,8 +2913,8 @@ export function SectionDiffView({
                               selectedFile === file.path && styles.fileRowActive,
                             ]}
                             onPress={() => {
-                              if (selectedCommit === undefined) {
-                                onClearFileDiffUnread(section.id, file.path);
+                              if (selectedCommit === undefined && selectedFile === file.path) {
+                                onClearFileAllUnread(section.id, file.path);
                               }
 
                               onSelectFile(file.path);
@@ -3322,12 +3373,13 @@ export function SectionDiffView({
           <Loading />
         ) : (
           <ScrollView
-            ref={mainScrollRef}
+            ref={setMainScrollRef}
             nativeID={mainScrollId}
             style={{ flex: 1 }}
             contentContainerStyle={styles.scrollContent}
           >
             <ScrollContainerIdContext value={mainScrollId}>
+            <ScrollContainerNodeContext value={scrollContainerNode}>
             {selectedCommit !== undefined ? (
               <View style={styles.commitBanner}>
                 <Text style={styles.guideStep}>
@@ -3426,6 +3478,7 @@ export function SectionDiffView({
                 const fileAnns = annotationsByFile.get(file.path) ?? [];
                 const fileCmts = commentsByFile.get(file.path) ?? [];
                 const hasDiffUpdate = selectedCommit === undefined && unreadDiffPaths.has(file.path);
+                const hasAnyUnread = fileHasUnreadUpdate(file.path);
                 const isQuietFile = fileAnns.length === 0 && fileCmts.length === 0 && !hasDiffUpdate;
 
                 return (
@@ -3448,12 +3501,13 @@ export function SectionDiffView({
                   unreadCommentIds={unreadCommentIds}
                   newAgentReplyCommentIds={newAgentReplyCommentIds}
                   hasDiffUpdate={hasDiffUpdate}
+                  hasAnyUnread={hasAnyUnread}
                   defaultCollapsed={shouldAutoCollapseQuiet && isQuietFile}
                   forceExpanded={expandAllQuietFiles || selectedFile === file.path}
                   expandForTarget={pendingScroll?.path === file.path}
                   onExpandLargeFile={handleExpandLargeFile}
-                  onClearDiffUpdate={() => {
-                    onClearFileDiffUnread(section.id, file.path);
+                  onFileViewed={() => {
+                    onClearFileAllUnread(section.id, file.path);
                   }}
                   onClearAnnotationUnread={onClearAnnotationUnread}
                   onClearCommentUnread={onClearCommentUnread}
@@ -3482,6 +3536,7 @@ export function SectionDiffView({
                 );
               })
             )}
+            </ScrollContainerNodeContext>
             </ScrollContainerIdContext>
           </ScrollView>
         )}

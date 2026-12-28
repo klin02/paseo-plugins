@@ -1302,6 +1302,124 @@ export function AiReviewPanel({
     });
   }, []);
 
+  // Clears every unread notification (diff update + annotation updates + line-comment replies)
+  // associated with a file once the user finishes reading it, removing both sidebar and top badges.
+  const clearFileAllUnread = useCallback(
+    (sectionId: string, path: string) => {
+      clearFileDiffUnread(sectionId, path);
+
+      if (activeReview === undefined) {
+        return;
+      }
+
+      const annIds = activeReview.annotations
+        .filter((ann) => ann.sectionId === sectionId && ann.path === path)
+        .map((ann) => ann.id);
+      const cmtIds = activeReview.lineComments
+        .filter((cmt) => cmt.sectionId === sectionId && cmt.path === path)
+        .map((cmt) => cmt.id);
+
+      if (annIds.length > 0) {
+        const removeSet = new Set(annIds);
+
+        setUnreadAnnotationIds((curr) => {
+          let changed = false;
+
+          for (const id of removeSet) {
+            if (curr.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+
+          if (!changed) {
+            return curr;
+          }
+
+          const next = new Set(curr);
+
+          for (const id of removeSet) {
+            next.delete(id);
+          }
+
+          return next;
+        });
+        setNewAgentReplyAnnotationIds((curr) => {
+          let changed = false;
+
+          for (const id of removeSet) {
+            if (curr.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+
+          if (!changed) {
+            return curr;
+          }
+
+          const next = new Set(curr);
+
+          for (const id of removeSet) {
+            next.delete(id);
+          }
+
+          return next;
+        });
+      }
+
+      if (cmtIds.length > 0) {
+        const removeSet = new Set(cmtIds);
+
+        setUnreadCommentIds((curr) => {
+          let changed = false;
+
+          for (const id of removeSet) {
+            if (curr.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+
+          if (!changed) {
+            return curr;
+          }
+
+          const next = new Set(curr);
+
+          for (const id of removeSet) {
+            next.delete(id);
+          }
+
+          return next;
+        });
+        setNewAgentReplyCommentIds((curr) => {
+          let changed = false;
+
+          for (const id of removeSet) {
+            if (curr.has(id)) {
+              changed = true;
+              break;
+            }
+          }
+
+          if (!changed) {
+            return curr;
+          }
+
+          const next = new Set(curr);
+
+          for (const id of removeSet) {
+            next.delete(id);
+          }
+
+          return next;
+        });
+      }
+    },
+    [activeReview, clearFileDiffUnread],
+  );
+
   const clearAllUnread = useCallback(() => {
     setUnreadAnnotationIds(new Set());
     setNewAgentReplyAnnotationIds(new Set());
@@ -2690,6 +2808,7 @@ export function AiReviewPanel({
                 unreadDiffPaths={unreadDiffBySection.get(activeSection.id) ?? new Set()}
                 onFilesDiffUpdated={handleFilesDiffUpdated}
                 onClearFileDiffUnread={clearFileDiffUnread}
+                onClearFileAllUnread={clearFileAllUnread}
                 onClearAnnotationUnread={clearAnnotationUnread}
                 onClearCommentUnread={clearCommentUnread}
                 refreshToken={refreshToken}
