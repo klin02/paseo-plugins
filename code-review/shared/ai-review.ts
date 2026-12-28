@@ -34,6 +34,7 @@ export const reviewSectionSchema = z.object({
   directory: z.string().min(1),
   source: diffSourceSchema,
   git: sectionGitTargetSchema.optional(),
+  prUrl: z.string().min(1).optional(),
   files: z.array(z.string().min(1)).optional(),
   summary: z.string().optional(),
 });
@@ -88,7 +89,10 @@ export const lineCommentSchema = z.object({
   endLine: positiveLine,
   body: z.string().min(1),
   createdAt: z.int(),
+  updatedAt: z.int().optional(),
   status: z.enum(["draft", "sent"]),
+  resolved: z.boolean().optional(),
+  replies: z.array(threadReplySchema).optional(),
 });
 
 export type LineComment = z.infer<typeof lineCommentSchema>;
@@ -158,6 +162,14 @@ export const sectionCommitSchema = z.object({
 
 export type SectionCommit = z.infer<typeof sectionCommitSchema>;
 
+export const sectionDiffStatsSchema = z.object({
+  files: z.number().int().nonnegative(),
+  added: z.number().int().nonnegative(),
+  removed: z.number().int().nonnegative(),
+});
+
+export type SectionDiffStats = z.infer<typeof sectionDiffStatsSchema>;
+
 export const aiReviewSectionCommitsRpc = defineRpc({
   name: "ai-review.section-commits",
   input: z.object({
@@ -170,6 +182,8 @@ export const aiReviewSectionCommitsRpc = defineRpc({
     branch: z.string().optional(),
     baseRef: z.string().optional(),
     headRef: z.string().optional(),
+    baseStats: sectionDiffStatsSchema.optional(),
+    totalCommits: z.number().int().nonnegative().optional(),
     commits: z.array(sectionCommitSchema),
     error: z.string().optional(),
   }),
@@ -219,6 +233,21 @@ export const aiReviewReplyActionSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("delete-line-comment"),
     commentId: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("toggle-line-comment-resolved"),
+    commentId: z.string().min(1),
+    resolved: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("set-line-comment-draft"),
+    commentId: z.string().min(1),
+    body: z.string(),
+  }),
+  z.object({
+    kind: z.literal("delete-line-comment-reply"),
+    commentId: z.string().min(1),
+    replyId: z.string().min(1),
   }),
 ]);
 
@@ -283,6 +312,26 @@ export const workspaceGitRepoSchema = z.object({
 });
 
 export type WorkspaceGitRepo = z.infer<typeof workspaceGitRepoSchema>;
+
+export const sectionPrLinkSchema = z.object({
+  sectionId: z.string(),
+  label: z.string(),
+  url: z.string(),
+});
+
+export type SectionPrLink = z.infer<typeof sectionPrLinkSchema>;
+
+export const aiReviewSectionLinksRpc = defineRpc({
+  name: "ai-review.section-links",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    sections: z.array(reviewSectionSchema),
+    summary: z.string().optional(),
+  }),
+  output: z.object({
+    links: z.array(sectionPrLinkSchema),
+  }),
+});
 
 export const aiReviewGitReposRpc = defineRpc({
   name: "ai-review.git-repos",

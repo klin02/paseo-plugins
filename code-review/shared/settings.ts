@@ -55,6 +55,24 @@ export function busySendBehaviorOf(view: {
   return view.busySendBehavior ?? "steer";
 }
 
+export const reviewDiffModeSchema = z.enum(["inline", "auto", "split"]);
+export type ReviewDiffMode = z.infer<typeof reviewDiffModeSchema>;
+
+export function defaultDiffModeOf(view: {
+  defaultDiffMode?: ReviewDiffMode | undefined;
+}): ReviewDiffMode {
+  return view.defaultDiffMode ?? "inline";
+}
+
+export const explanationPlacementSchema = z.enum(["inline", "beside"]);
+export type DefaultExplanationPlacement = z.infer<typeof explanationPlacementSchema>;
+
+export function defaultExplanationPlacementOf(view: {
+  defaultExplanationPlacement?: DefaultExplanationPlacement | undefined;
+}): DefaultExplanationPlacement {
+  return view.defaultExplanationPlacement ?? "inline";
+}
+
 export interface VerificationDelegationConfig {
   enabled: boolean;
   /** "same" (default) | "profile:<name>" | "provider:<provider[/model]>" | "custom" */
@@ -171,6 +189,10 @@ export const viewSettings = defineSettings({
     enterBehavior: enterBehaviorSchema.optional(),
     // How review feedback is delivered while the target agent is running (default: "steer" to send directly into the active turn; falls back to queue if unsupported).
     busySendBehavior: busySendBehaviorSchema.optional(),
+    // Default diff layout in the Code Review panel (default: "inline"; can still be toggled per session in the top bar).
+    defaultDiffMode: reviewDiffModeSchema.optional(),
+    // Default placement of AI explanation cards in the Code Review panel (default: "inline"; can still be toggled per session in the top bar).
+    defaultExplanationPlacement: explanationPlacementSchema.optional(),
     // Whether to instruct the main agent to delegate long build/lint/test verification tasks to a subagent (default: true).
     delegateVerificationTasks: z.boolean().optional(),
     // Which AI to use for delegated build/test subagents: "same" (default), "profile:<name>", "provider:<id>", or "custom".

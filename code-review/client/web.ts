@@ -13,6 +13,17 @@ interface PageScrollEvent {
   readonly target: { readonly id?: string } | null;
 }
 
+interface PageIntersectionEntry {
+  readonly isIntersecting: boolean;
+  readonly intersectionRatio: number;
+  readonly intersectionRect: { readonly height: number };
+}
+
+interface PageIntersectionObserver {
+  observe: (target: PageElement) => void;
+  disconnect: () => void;
+}
+
 interface PageElement {
   readonly id: string;
   readonly tagName: string;
@@ -58,17 +69,25 @@ declare const document: {
   readonly head: { append: (element: PageStyleElement) => void };
   readonly body: PageElement;
   readonly activeElement: PageElement | null;
+  readonly visibilityState?: string;
   addEventListener: (
-    type: "scroll",
+    type: "scroll" | "visibilitychange",
     listener: (event: PageScrollEvent) => void,
-    capture: true,
+    capture?: boolean,
   ) => void;
   removeEventListener: (
-    type: "scroll",
+    type: "scroll" | "visibilitychange",
     listener: (event: PageScrollEvent) => void,
-    capture: true,
+    capture?: boolean,
   ) => void;
 };
+
+declare const IntersectionObserver:
+  | (new (
+      callback: (entries: readonly PageIntersectionEntry[]) => void,
+      options?: { root?: PageElement | null; threshold?: readonly number[] },
+    ) => PageIntersectionObserver)
+  | undefined;
 
 declare function queueMicrotask(task: () => void): void;
 
@@ -403,6 +422,102 @@ export function useStuckAt(id: string, top: number | undefined): void {
       element.style.top = `${top}px`;
     }
   }, [id, top]);
+}
+
+export function hasVisibleDwellSupport(): boolean {
+  return Platform.OS === "web" && typeof IntersectionObserver === "function";
+}
+
+// Fires `onDwell` once `elementId` stays visibly inside `containerId` (or the viewport) for
+// `dwellMs` while the page is visible, so unread reminders clear naturally after the user reads.
+export function useVisibleDwell(
+  elementId: string | undefined,
+  containerId: string | null,
+  active: boolean,
+  onDwell: (() => void) | undefined,
+  dwellMs = 1200,
+): void {
+  const latestOnDwell = useLatest(onDwell);
+
+  useEffect(() => {
+    if (
+      Platform.OS !== "web" ||
+      !active ||
+      elementId === undefined ||
+      typeof IntersectionObserver !== "function"
+    ) {
+      return () => {};
+    }
+
+    const element = document.querySelector(`#${CSS.escape(elementId)}`);
+
+    if (element === null) {
+      return () => {};
+    }
+
+    const root =
+      containerId !== null ? document.querySelector(`#${CSS.escape(containerId)}`) : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let visibleNow = false;
+    let fired = false;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleIfVisible = () => {
+      if (fired || !visibleNow || document.visibilityState === "hidden") {
+        clearTimer();
+
+        return;
+      }
+
+      if (timer !== null) {
+        return;
+      }
+
+      timer = setTimeout(() => {
+        timer = null;
+
+        if (!fired && visibleNow && document.visibilityState !== "hidden") {
+          fired = true;
+          latestOnDwell.current?.();
+        }
+      }, dwellMs);
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+
+        if (entry === undefined) {
+          return;
+        }
+
+        visibleNow =
+          entry.isIntersecting &&
+          (entry.intersectionRatio >= 0.4 || entry.intersectionRect.height >= 120);
+        scheduleIfVisible();
+      },
+      { root, threshold: [0, 0.05, 0.2, 0.4] },
+    );
+
+    const onVisibility = () => {
+      scheduleIfVisible();
+    };
+
+    observer.observe(element);
+    document.addEventListener("visibilitychange", onVisibility, false);
+
+    return () => {
+      clearTimer();
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility, false);
+    };
+  }, [elementId, containerId, active, dwellMs, latestOnDwell]);
 }
 
 // Has the element with the id stick `bottom` px above the bottom edge of its scroll container while

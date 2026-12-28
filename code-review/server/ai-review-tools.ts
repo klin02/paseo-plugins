@@ -59,6 +59,7 @@ const publishTool = defineAgentTool({
       .min(1)
       .describe(
         "Subdirectories or change scopes to inspect separately. Use relative directory paths from the workspace root (e.g. 'XiangShan', 'difftest', '.'). " +
+          "When changes correspond to a PR, set `prUrl` (e.g. 'https://github.com/owner/repo/pull/123') so the user can open it in the browser with one click. " +
           "When changes live in a git worktree or local branch, also set `git: { worktree?, branch?, baseBranch? }` (e.g. `{ worktree: 'worktrees/my-wt/XiangShan', branch: 'feat/x', baseBranch: 'origin/master' }`) so Code Review can list and inspect each commit on your feature branch directly inside that section (without scanning unrelated worktrees or untracked files).",
       ),
     annotations: z
@@ -110,7 +111,7 @@ const updateTool = defineAgentTool({
   name: "code_review_update",
   title: "Update local Code Review",
   description:
-    "Incrementally update the active local Code Review: upsert sections/explanations, reply to user feedback inside existing explanation cards (aiReplies) or the global thread (globalReply), or mark annotations resolved.",
+    "Incrementally update the active local Code Review: upsert sections/explanations, reply to user feedback inside existing explanation cards (aiReplies), standalone line comments (commentReplies), or the global thread (globalReply), and mark resolved items.",
   input: z.object({
     reviewId: z.string().min(1).optional().describe("Optional review ID; defaults to this agent's active review"),
     title: z.string().min(1).optional(),
@@ -133,6 +134,16 @@ const updateTool = defineAgentTool({
       )
       .optional()
       .describe("Add AI follow-up answers inside existing explanation threads"),
+    commentReplies: z
+      .array(
+        z.object({
+          commentId: z.string().min(1),
+          body: z.string().min(1),
+          resolve: z.boolean().optional().describe("Set true once the standalone line comment is resolved"),
+        }),
+      )
+      .optional()
+      .describe("Add AI answers to user standalone line comments (commentId: cmt_...) and mark them resolved when addressed"),
     globalReply: z
       .string()
       .min(1)
@@ -158,6 +169,7 @@ const updateTool = defineAgentTool({
       upsertAnnotations: input.upsertAnnotations,
       removeAnnotationIds: input.removeAnnotationIds,
       aiReplies: input.aiReplies,
+      commentReplies: input.commentReplies,
       globalReply: input.globalReply,
     });
 
@@ -199,10 +211,10 @@ const baseReviewInstruction =
   "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
   "When the user asks you to explain, present, or review code modifications (especially across multiple subdirectories or git worktrees), " +
   "call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
-  "(2) one `section` per modified subdirectory, setting `directory`, `source` (`working`, `staged`, `unstaged`, `commit`, `range`, or `patch`), " +
-  "and whenever working in a git worktree or local branch, explicitly populating `git: { worktree, branch, baseBranch }` (relative to workspace root or absolute path) so the user can step through individual commits on that branch (`baseBranch..branch`) directly inside the Code Review section with zero directory scanning; " +
+  "(2) one `section` per modified subdirectory, setting `directory`, optional `prUrl` if there is a PR URL for that repo, and `source` — prefer live git `source: { kind: 'range', from: '<baseBranch>', to: 'WORKTREE' }` when reviewing a checked-out local dev worktree (or `to: '<localBranch>'` for another local branch, or `working` for uncommitted edits; use `patch` only when no local git repo/worktree is accessible) so diffs and commits auto-sync whenever files or commits change; " +
+  "and whenever working in a git worktree or local branch, ALWAYS populate `git: { worktree, branch, baseBranch }` with the actual local worktree path (relative to workspace root or absolute), the local development branch name (not literal 'HEAD'), and the PR base branch (e.g. 'origin/master') so the Code Review panel immediately displays `baseBranch..branch`, the PR diff scale (`files/+added/-removed`), and every commit on that branch with zero directory scanning; " +
   "and (3) concise line-anchored `annotations` explaining the why/how. " +
-  "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `globalReply`, and/or updated `summary`/annotations). " +
+  "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `commentReplies` with `resolve: true` once solved for standalone line comments `commentId`, `globalReply`, and/or updated `summary`/annotations). " +
   "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";
 
 export function buildReviewSystemInstruction(delegation: VerificationDelegationConfig): string {

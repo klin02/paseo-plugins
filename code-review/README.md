@@ -14,18 +14,16 @@ No extra skill files, rules, or manual MCP setup are needed. The plugin automati
 
 ## Features
 
-- **Multi-subdirectory reviews**: Group changes across multiple subdirectories or sub-repositories into separate tabs (`working`, `staged`, `unstaged`, `commit`, `range`, or raw `patch`, with optional file whitelists).
-- **Side-by-side & inline diff + explanations**: Syntax-highlighted Unified/Split diffs with AI Markdown explanations beside each hunk (wide layouts) or inline (narrow layouts), plus live auto-refresh when files change on disk.
-- **Structured overview & navigation**: Collapsible top global summary (Problem / Approach / Outcome), Overview walkthrough tab, and a resizable split left sidebar (Files on top, Explanations & Comments jump guide below).
-- **Smooth review loop**:
-  - Always-visible reply input per explanation card (stored smoothly in client memory until sent—no auto-save flicker, no scroll jump).
-  - Default **Enter to send, Shift+Enter for newline** (configurable under **Settings → Plugins → Code Review**).
-  - **Resolved checkbox (`已解决`)** automatically collapses finished cards into a single line while allowing one-click re-open.
-  - Earlier multi-round exchanges collapse by default, keeping the latest AI reply visible.
-  - Persistent bottom global feedback dock bundles any global comment together with all filled card replies and sends them back into the same working conversation.
-- **Clean main chat timeline**: Review feedback messages and `code_review_*` tool calls fold automatically into compact 1-line expandable cards in the main conversation, while the AI keeps its main-chat reply to a brief 1–2 line summary/reminder.
-- **Local Git mode**: Top-left mode switch lets you toggle between AI Code Review and local-only Better Diff Git view (staging hunks/lines, commit history, branch comparison) with all GitHub PR access disabled.
-- **Strictly local**: All review state stays on the local daemon host (`~/.paseo/ai-code-review/`). Never reads from or posts to GitHub PRs.
+- **Multi-subdirectory / multi-PR reviews**: Group changes across multiple subdirectories, submodules, or git worktrees into concise PR tabs (`已解决/总数` progress badges), with clickable top PR browser links and a one-click jump link back to the source Paseo conversation.
+- **Inline & side-by-side diff + explanations**: Syntax-highlighted diffs defaulting to **Inline Diff + Inline Explanations** (configurable under **Settings → Plugins → Code Review**, with quick top-bar switches), plus live auto-refresh on both file edits and new commits.
+- **Built-in branch commits & PR scale**: Each section displays its local development branch, PR-vs-base diff scale (`files / +added / -removed`), exact total commit count (`Commits (N)`), and an inline collapsible commit list for in-place commit filtering alongside matching AI explanations.
+- **Smooth review loop & status tracking**:
+  - Always-visible reply input per card (persisted locally with zero flicker/scroll jump), defaulting to **Enter to send, Shift+Enter for newline**.
+  - **Standalone line comments (`行内意见`)** support AI replies (`commentReplies`), follow-up questions, and green-check resolution just like AI explanation cards.
+  - Amber `待回复` badges track sent feedback awaiting AI replies; green `新回复` / `更新` reminders auto-clear after reading; new AI replies on resolved items automatically reopen and clear the muted/checked state.
+  - Smart busy-agent delivery (defaults to `steer` with queue coalescing + unanswered-feedback reminders) and configurable subagent delegation for long build/lint/test runs.
+- **Clean main chat timeline**: Review feedback messages, `code_review_*` tool calls, and `[Code Review]` replies fold automatically into compact 1-line cards in the main conversation.
+- **Strictly local**: All review state stays on the local daemon host (`~/.paseo/ai-code-review/`). Never reads from or posts comments to GitHub PRs.
 
 ## Attribution & License
 

@@ -17,7 +17,7 @@ type Diff = RpcOutput<typeof diffRpc>;
 type Hunk = Diff["hunks"][number];
 
 export interface DraftItem {
-  kind: "annotation-reply" | "line-comment";
+  kind: "annotation-reply" | "line-comment" | "line-comment-reply";
   id: string;
   sectionId: string;
   sectionLabel: string;
@@ -29,6 +29,8 @@ export interface DraftItem {
   annotationId?: string | undefined;
   annotationTitle?: string | undefined;
   annotationExcerpt?: string | undefined;
+  commentId?: string | undefined;
+  commentExcerpt?: string | undefined;
   body: string;
   createdAt: number;
 }
@@ -89,6 +91,49 @@ export function categoryMeta(category: AnnotationCategory): {
   }
 }
 
+export function isCommitShaLike(ref: string | undefined): boolean {
+  return ref !== undefined && /^[0-9a-f]{7,40}$/iu.test(ref.trim());
+}
+
+export function formatBranchRangeLabel(
+  baseRef?: string | undefined,
+  headRef?: string | undefined,
+  branch?: string | undefined,
+): string | null {
+  const cleanRef = (val: string | undefined): string | undefined => {
+    const trimmed = val?.trim();
+
+    if (
+      trimmed === undefined ||
+      trimmed.length === 0 ||
+      trimmed === "HEAD" ||
+      trimmed.startsWith("HEAD@") ||
+      isCommitShaLike(trimmed)
+    ) {
+      return undefined;
+    }
+
+    return trimmed;
+  };
+
+  const head = cleanRef(headRef) ?? cleanRef(branch);
+  const base = cleanRef(baseRef);
+
+  if (base !== undefined && head !== undefined) {
+    return `${base}..${head}`;
+  }
+
+  if (head !== undefined) {
+    return head;
+  }
+
+  if (base !== undefined) {
+    return `vs ${base}`;
+  }
+
+  return null;
+}
+
 export function sourceBadgeLabel(source: DiffSource): string {
   switch (source.kind) {
     case "working":
@@ -98,9 +143,22 @@ export function sourceBadgeLabel(source: DiffSource): string {
     case "unstaged":
       return "未暂存";
     case "commit":
-      return `commit ${source.commit.slice(0, 8)}`;
-    case "range":
-      return `${source.from}..${source.to ?? "HEAD"}`;
+      return "单次提交";
+    case "range": {
+      const fromIsSha = isCommitShaLike(source.from);
+      const to = source.to;
+      const toIsSha = isCommitShaLike(to);
+
+      if (fromIsSha || toIsSha) {
+        if (to !== undefined && to !== "WORKTREE" && !toIsSha) {
+          return to;
+        }
+
+        return "分支改动";
+      }
+
+      return `${source.from}..${to === "WORKTREE" ? "工作区" : (to ?? "HEAD")}`;
+    }
     case "patch":
       return "Patch 片段";
   }
@@ -329,9 +387,9 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
   }
 
   for (const cmt of review.lineComments) {
-    if (cmt.status === "draft") {
-      const section = sectionsById.get(cmt.sectionId);
+    const section = sectionsById.get(cmt.sectionId);
 
+    if (cmt.status === "draft") {
       items.push({
         kind: "line-comment",
         id: cmt.id,
@@ -342,9 +400,30 @@ export function draftItemsOf(review: AiReviewDocument): DraftItem[] {
         side: cmt.side,
         startLine: cmt.startLine,
         endLine: cmt.endLine,
+        commentId: cmt.id,
         body: cmt.body,
         createdAt: cmt.createdAt,
       });
+    }
+
+    for (const rep of cmt.replies ?? []) {
+      if (rep.author === "user" && rep.status === "draft") {
+        items.push({
+          kind: "line-comment-reply",
+          id: rep.id,
+          sectionId: cmt.sectionId,
+          sectionLabel: section?.label ?? cmt.sectionId,
+          sectionDirectory: section?.directory ?? ".",
+          path: cmt.path,
+          side: cmt.side,
+          startLine: cmt.startLine,
+          endLine: cmt.endLine,
+          commentId: cmt.id,
+          commentExcerpt: firstLineExcerpt(cmt.body),
+          body: rep.body,
+          createdAt: rep.createdAt,
+        });
+      }
     }
   }
 
@@ -367,6 +446,13 @@ export interface UnansweredFeedbackSummary {
     loc: string;
     annotationId: string;
     title?: string | undefined;
+    excerpt: string;
+  }[];
+  comments: {
+    sectionLabel: string;
+    path: string;
+    loc: string;
+    commentId: string;
     excerpt: string;
   }[];
   globalBodies: string[];
@@ -487,6 +573,7 @@ export function unansweredSentFeedbackOf(
   excludeAnnotationIds: ReadonlySet<string> = new Set(),
   excludeGlobalBodies: ReadonlySet<string> = new Set(),
   maxItems = 12,
+  excludeCommentIds: ReadonlySet<string> = new Set(),
 ): UnansweredFeedbackSummary {
   const sectionById = new Map(review.sections.map((s) => [s.id, s] as const));
   const pendingAnns: {
@@ -541,6 +628,56 @@ export function unansweredSentFeedbackOf(
     .slice(-maxItems)
     .map(({ latestAt: _latestAt, ...rest }) => rest);
 
+  const pendingComments: {
+    latestAt: number;
+    sectionLabel: string;
+    path: string;
+    loc: string;
+    commentId: string;
+    excerpt: string;
+  }[] = [];
+
+  for (const cmt of review.lineComments) {
+    if (excludeCommentIds.has(cmt.id) || !isLineCommentAwaitingReply(cmt)) {
+      continue;
+    }
+
+    const relevant = (cmt.replies ?? []).filter(
+      (rep) => rep.author === "agent" || rep.status === "sent",
+    );
+    let lastAgentIdx = -1;
+
+    for (let i = relevant.length - 1; i >= 0; i -= 1) {
+      if (relevant[i]?.author === "agent") {
+        lastAgentIdx = i;
+        break;
+      }
+    }
+
+    const trailingUser = relevant
+      .slice(lastAgentIdx + 1)
+      .filter((rep) => rep.author === "user" && rep.status === "sent");
+    const rawText =
+      trailingUser.length > 0
+        ? trailingUser.map((rep) => rep.body.trim()).filter(Boolean).join(" / ")
+        : cmt.body.trim();
+    const sec = sectionById.get(cmt.sectionId);
+
+    pendingComments.push({
+      latestAt: trailingUser.at(-1)?.createdAt ?? cmt.updatedAt ?? cmt.createdAt,
+      sectionLabel: sec?.label ?? cmt.sectionId,
+      path: cmt.path,
+      loc: formatLineRange(cmt.startLine, cmt.endLine, cmt.side),
+      commentId: cmt.id,
+      excerpt: rawText.length > 140 ? `${rawText.slice(0, 140)}…` : rawText,
+    });
+  }
+
+  const orderedComments = pendingComments
+    .toSorted((a, b) => a.latestAt - b.latestAt)
+    .slice(-maxItems)
+    .map(({ latestAt: _latestAt, ...rest }) => rest);
+
   let lastGlobalAgentIdx = -1;
 
   for (let i = review.generalReplies.length - 1; i >= 0; i -= 1) {
@@ -559,6 +696,7 @@ export function unansweredSentFeedbackOf(
 
   return {
     annotations: orderedAnns,
+    comments: orderedComments,
     globalBodies,
   };
 }
@@ -582,8 +720,20 @@ function formatSingleDraftEntry(item: DraftItem): string {
     }
 
     entryLines.push(`   意见：${item.body}`);
+  } else if (item.kind === "line-comment-reply") {
+    entryLines.push(
+      `**\`${item.path}\` (${loc})** — 追问行内意见 (commentId: \`${item.commentId ?? ""}\`)`,
+    );
+
+    if (item.commentExcerpt !== undefined && item.commentExcerpt.length > 0) {
+      entryLines.push(`   > 原行内意见：${item.commentExcerpt}`);
+    }
+
+    entryLines.push(`   意见：${item.body}`);
   } else {
-    entryLines.push(`**\`${item.path}\` (${loc})** — 行内意见`);
+    entryLines.push(
+      `**\`${item.path}\` (${loc})** — 行内意见 (commentId: \`${item.commentId ?? item.id}\`)`,
+    );
     entryLines.push(`   意见：${item.body}`);
   }
 
@@ -679,12 +829,19 @@ export function formatReviewFeedbackPrompt(
 
   const totalLocalEntries = orderedHeadings.reduce((acc, [, entries]) => acc + entries.length, 0);
 
-  // Track annotations & global texts already included in the main body so we don't duplicate them in the reminder.
+  // Track annotations, line comments & global texts already included in the main body so we don't duplicate them in the reminder.
   const coveredAnnIds = new Set<string>();
+  const coveredCommentIds = new Set<string>();
 
   for (const item of items) {
     if (item.annotationId !== undefined) {
       coveredAnnIds.add(item.annotationId);
+    }
+
+    if (item.commentId !== undefined) {
+      coveredCommentIds.add(item.commentId);
+    } else if (item.kind === "line-comment") {
+      coveredCommentIds.add(item.id);
     }
   }
 
@@ -697,14 +854,23 @@ export function formatReviewFeedbackPrompt(
           coveredAnnIds.add(annId);
         }
       }
+
+      for (const match of entry.matchAll(/\(commentId:\s*`([^`]+)`\)/gu)) {
+        const commentId = match[1];
+
+        if (commentId !== undefined && commentId.length > 0) {
+          coveredCommentIds.add(commentId);
+        }
+      }
     }
   }
 
   const unanswered =
     options?.includeUnansweredReminder === false
-      ? { annotations: [], globalBodies: [] }
-      : unansweredSentFeedbackOf(review, coveredAnnIds, globalSet);
-  const unansweredCount = unanswered.annotations.length + unanswered.globalBodies.length;
+      ? { annotations: [], comments: [], globalBodies: [] }
+      : unansweredSentFeedbackOf(review, coveredAnnIds, globalSet, 12, coveredCommentIds);
+  const unansweredCount =
+    unanswered.annotations.length + unanswered.comments.length + unanswered.globalBodies.length;
 
   const summaryParts: string[] = [];
 
@@ -763,11 +929,17 @@ export function formatReviewFeedbackPrompt(
         `- **[${item.sectionLabel}] \`${item.path}\` (${item.loc})** — ${refTitle} (annotationId: \`${item.annotationId}\`)：${item.excerpt}`,
       );
     }
+
+    for (const item of unanswered.comments) {
+      lines.push(
+        `- **[${item.sectionLabel}] \`${item.path}\` (${item.loc})** — 行内意见 (commentId: \`${item.commentId}\`)：${item.excerpt}`,
+      );
+    }
   }
 
   lines.push(
     "",
-    "请在修改代码或答复后，一次性调用 `code_review_update`（用 `aiReplies` 一并回复上述所有涉及的 `annotationId`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里请以 `[Code Review] ` 开头回复 1~2 句简短结论并提醒到 Code Review 面板查看详情（便于主会话自动折叠，不要把详细解释重复贴一遍）。",
+    "请在修改代码或答复后，一次性调用 `code_review_update`（用 `aiReplies` 回复涉及的 `annotationId`、用 `commentReplies` 回复涉及的行内意见 `commentId` 并在解决后设 `resolve: true`、用 `globalReply` 回复全局意见，并视情况更新 `summary` 或解释）。主对话里请以 `[Code Review] ` 开头回复 1~2 句简短结论并提醒到 Code Review 面板查看详情（便于主会话自动折叠，不要把详细解释重复贴一遍）。",
   );
 
   const hint = options?.delegationHint?.trim();
@@ -841,19 +1013,26 @@ export function sectionGuideItemsOf(
 
       return a.startLine - b.startLine || a.createdAt - b.createdAt;
     })
-    .map((cmt) => ({
-      key: `cmt:${cmt.id}`,
-      kind: "line-comment",
-      id: cmt.id,
-      path: cmt.path,
-      side: cmt.side,
-      startLine: cmt.startLine,
-      endLine: cmt.endLine,
-      title: firstLineExcerpt(cmt.body, 60) || "行内意见",
-      resolved: false,
-      hasDraft: cmt.status === "draft",
-      replyCount: 0,
-    }));
+    .map((cmt) => {
+      const replies = cmt.replies ?? [];
+
+      return {
+        key: `cmt:${cmt.id}`,
+        kind: "line-comment" as const,
+        id: cmt.id,
+        path: cmt.path,
+        side: cmt.side,
+        startLine: cmt.startLine,
+        endLine: cmt.endLine,
+        title: firstLineExcerpt(cmt.body, 60) || "行内意见",
+        resolved: cmt.resolved === true,
+        hasDraft:
+          cmt.status === "draft" ||
+          replies.some((rep) => rep.author === "user" && rep.status === "draft"),
+        replyCount: replies.filter((rep) => !(rep.author === "user" && rep.status === "draft"))
+          .length,
+      };
+    });
 
   return [...annItems, ...commentItems];
 }
@@ -861,6 +1040,8 @@ export function sectionGuideItemsOf(
 export interface ReviewUpdateDiff {
   updatedAnnotationIds: string[];
   newAgentReplyAnnotationIds: string[];
+  updatedCommentIds: string[];
+  newAgentReplyCommentIds: string[];
   updatedGlobal: boolean;
 }
 
@@ -869,7 +1050,13 @@ export function detectReviewUpdates(
   next: AiReviewDocument,
 ): ReviewUpdateDiff {
   if (prev.id !== next.id) {
-    return { updatedAnnotationIds: [], newAgentReplyAnnotationIds: [], updatedGlobal: false };
+    return {
+      updatedAnnotationIds: [],
+      newAgentReplyAnnotationIds: [],
+      updatedCommentIds: [],
+      newAgentReplyCommentIds: [],
+      updatedGlobal: false,
+    };
   }
 
   const prevById = new Map(prev.annotations.map((ann) => [ann.id, ann] as const));
@@ -904,6 +1091,30 @@ export function detectReviewUpdates(
     }
   }
 
+  const prevCmtById = new Map(prev.lineComments.map((cmt) => [cmt.id, cmt] as const));
+  const updatedCommentIds: string[] = [];
+  const newAgentReplyCommentIds: string[] = [];
+
+  for (const cmt of next.lineComments) {
+    const old = prevCmtById.get(cmt.id);
+
+    if (old === undefined) {
+      continue;
+    }
+
+    const oldAgentReplyIds = new Set(
+      (old.replies ?? []).filter((rep) => rep.author === "agent").map((rep) => rep.id),
+    );
+    const hasNewAgentReply = (cmt.replies ?? []).some(
+      (rep) => rep.author === "agent" && !oldAgentReplyIds.has(rep.id),
+    );
+
+    if (hasNewAgentReply) {
+      newAgentReplyCommentIds.push(cmt.id);
+      updatedCommentIds.push(cmt.id);
+    }
+  }
+
   const prevGlobalAgentIds = new Set(
     prev.generalReplies.filter((rep) => rep.author === "agent").map((rep) => rep.id),
   );
@@ -912,7 +1123,53 @@ export function detectReviewUpdates(
   );
   const updatedGlobal = hasNewGlobalAgentReply || prev.summary !== next.summary;
 
-  return { updatedAnnotationIds, newAgentReplyAnnotationIds, updatedGlobal };
+  return {
+    updatedAnnotationIds,
+    newAgentReplyAnnotationIds,
+    updatedCommentIds,
+    newAgentReplyCommentIds,
+    updatedGlobal,
+  };
+}
+
+export function isAnnotationAwaitingReply(annotation: ReviewAnnotation): boolean {
+  if (annotation.resolved) {
+    return false;
+  }
+
+  const sentThread = annotation.replies.filter(
+    (rep) => rep.author === "agent" || rep.status === "sent",
+  );
+  const latest = sentThread.at(-1);
+
+  return latest !== undefined && latest.author === "user" && latest.status === "sent";
+}
+
+export function isLineCommentAwaitingReply(comment: LineComment): boolean {
+  if (comment.resolved === true || comment.status !== "sent") {
+    return false;
+  }
+
+  const sentThread = (comment.replies ?? []).filter(
+    (rep) => rep.author === "agent" || rep.status === "sent",
+  );
+
+  if (sentThread.length === 0) {
+    return true;
+  }
+
+  const latest = sentThread.at(-1);
+
+  return latest !== undefined && latest.author === "user" && latest.status === "sent";
+}
+
+export function isGlobalAwaitingReply(review: AiReviewDocument): boolean {
+  const sentThread = review.generalReplies.filter(
+    (rep) => rep.author === "agent" || rep.status === "sent",
+  );
+  const latest = sentThread.at(-1);
+
+  return latest !== undefined && latest.author === "user" && latest.status === "sent";
 }
 
 export function splitThreadReplies(replies: readonly ThreadReply[]): {
@@ -1164,8 +1421,14 @@ export function summarizeReviewToolCall(input: {
       summaryParts.push(`${String(args["annotations"].length)} 条解释`);
     }
 
-    if (Array.isArray(args["aiReplies"]) && args["aiReplies"].length > 0) {
-      summaryParts.push(`${String(args["aiReplies"].length)} 条答复`);
+    const aiReplyCount = Array.isArray(args["aiReplies"]) ? args["aiReplies"].length : 0;
+    const commentReplyCount = Array.isArray(args["commentReplies"])
+      ? args["commentReplies"].length
+      : 0;
+    const totalReplyCount = aiReplyCount + commentReplyCount;
+
+    if (totalReplyCount > 0) {
+      summaryParts.push(`${String(totalReplyCount)} 条答复`);
     }
 
     if (typeof args["globalReply"] === "string" && args["globalReply"].trim().length > 0) {
@@ -1205,10 +1468,14 @@ export function summarizeReviewToolCall(input: {
 export function sectionSummaryCounts(
   review: AiReviewDocument,
   section: ReviewSection,
-): { annotations: number; unresolved: number; drafts: number } {
+  unreadAnnotationIds?: ReadonlySet<string>,
+  unreadCommentIds?: ReadonlySet<string>,
+): { annotations: number; unresolved: number; drafts: number; resolvedItems: number; totalItems: number } {
   let annotations = 0;
   let unresolved = 0;
   let drafts = 0;
+  let resolvedItems = 0;
+  let totalItems = 0;
 
   for (const ann of review.annotations) {
     if (ann.sectionId !== section.id) {
@@ -1216,8 +1483,13 @@ export function sectionSummaryCounts(
     }
 
     annotations += 1;
+    totalItems += 1;
 
-    if (!ann.resolved) {
+    const isResolved = ann.resolved && !(unreadAnnotationIds?.has(ann.id) ?? false);
+
+    if (isResolved) {
+      resolvedItems += 1;
+    } else {
       unresolved += 1;
     }
 
@@ -1229,12 +1501,85 @@ export function sectionSummaryCounts(
   }
 
   for (const cmt of review.lineComments) {
-    if (cmt.sectionId === section.id && cmt.status === "draft") {
+    if (cmt.sectionId !== section.id) {
+      continue;
+    }
+
+    totalItems += 1;
+
+    if (cmt.resolved === true && !(unreadCommentIds?.has(cmt.id) ?? false)) {
+      resolvedItems += 1;
+    }
+
+    if (cmt.status === "draft") {
       drafts += 1;
+    }
+
+    for (const rep of cmt.replies ?? []) {
+      if (rep.author === "user" && rep.status === "draft") {
+        drafts += 1;
+      }
     }
   }
 
-  return { annotations, unresolved, drafts };
+  return { annotations, unresolved, drafts, resolvedItems, totalItems };
+}
+
+export function reviewResolutionCounts(
+  review: AiReviewDocument,
+  unreadAnnotationIds?: ReadonlySet<string>,
+  unreadCommentIds?: ReadonlySet<string>,
+): { resolvedItems: number; totalItems: number } {
+  let resolvedItems = 0;
+  let totalItems = 0;
+
+  for (const ann of review.annotations) {
+    totalItems += 1;
+
+    if (ann.resolved && !(unreadAnnotationIds?.has(ann.id) ?? false)) {
+      resolvedItems += 1;
+    }
+  }
+
+  for (const cmt of review.lineComments) {
+    totalItems += 1;
+
+    if (cmt.resolved === true && !(unreadCommentIds?.has(cmt.id) ?? false)) {
+      resolvedItems += 1;
+    }
+  }
+
+  return { resolvedItems, totalItems };
+}
+
+const sectionRepoPrPattern = /(?:[a-zA-Z0-9._-]+\/)?(?<repo>[a-zA-Z0-9._-]+)#(?<num>\d+)\b/u;
+const sectionUrlPrPattern = /\/(?<repo>[^/]+)\/(?:pull|merge_requests)\/(?<num>\d+)\b/iu;
+
+export function shortSectionTabLabel(section: ReviewSection, prUrl?: string): string {
+  const trimmed = section.label.trim();
+  const labelPr = sectionRepoPrPattern.exec(trimmed)?.groups;
+
+  if (labelPr?.["repo"] && labelPr["num"]) {
+    return `${labelPr["repo"]}#${labelPr["num"]}`;
+  }
+
+  const effectiveUrl = prUrl ?? section.prUrl;
+
+  if (effectiveUrl !== undefined) {
+    const urlPr = sectionUrlPrPattern.exec(effectiveUrl)?.groups;
+
+    if (urlPr?.["repo"] && urlPr["num"]) {
+      return `${urlPr["repo"]}#${urlPr["num"]}`;
+    }
+  }
+
+  const head = trimmed
+    .split(/\s+[—–-]\s+|[:：]\s*/u)[0]
+    ?.replace(/\s*\((?:OPEN|CLOSED|MERGED|DRAFT)\)\s*$/iu, "")
+    .trim();
+  const base = head && head.length > 0 ? head : trimmed;
+
+  return base.length > 24 ? `${base.slice(0, 23)}…` : base;
 }
 
 export function gitTargetFromSection(section: ReviewSection): GitRepoTargetInput {

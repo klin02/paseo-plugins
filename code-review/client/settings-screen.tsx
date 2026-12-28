@@ -18,6 +18,8 @@ import { StyleSheet, Text } from "react-native";
 
 import {
   busySendBehaviorOf,
+  defaultDiffModeOf,
+  defaultExplanationPlacementOf,
   enterBehaviorOf,
   fontSizeRanges,
   layoutSettings,
@@ -50,6 +52,17 @@ const busySendBehaviors = [
   { label: "直接发入当前回合（steer，不支持时自动排队）", value: "steer" },
   { label: "排队等本回合结束（queue）", value: "queue" },
   { label: "中断当前回合立即处理（interrupt）", value: "interrupt" },
+] as const;
+
+const defaultDiffModes = [
+  { label: "内联（默认）", value: "inline" },
+  { label: "自动（宽屏并排、窄屏内联）", value: "auto" },
+  { label: "并排", value: "split" },
+] as const;
+
+const defaultExplanationPlacements = [
+  { label: "解释在行内（默认）", value: "inline" },
+  { label: "解释在右侧", value: "beside" },
 ] as const;
 
 const diffSizes = sizeOptions(fontSizeRanges.diff);
@@ -298,6 +311,24 @@ export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
       <VerificationDelegationSection settings={settings} />
       <SettingsSection title="Layout">
         <SettingsCard>
+          <SettingsSelect
+            label="默认 Diff 视图"
+            hint="Code Review 面板打开时的默认 Diff 展示方式，仍可随时在面板顶部按钮临时切换"
+            value={defaultDiffModeOf(settings.values)}
+            options={defaultDiffModes}
+            onValueChange={(defaultDiffMode) => {
+              void settings.change({ defaultDiffMode });
+            }}
+          />
+          <SettingsSelect
+            label="默认解释位置"
+            hint="Code Review 面板打开时 AI 解释卡片的默认摆放位置，仍可随时在面板顶部按钮临时切换"
+            value={defaultExplanationPlacementOf(settings.values)}
+            options={defaultExplanationPlacements}
+            onValueChange={(defaultExplanationPlacement) => {
+              void settings.change({ defaultExplanationPlacement });
+            }}
+          />
           <SettingsSelect
             label="Diff style"
             hint="Auto shows diffs side by side where lines of the line length fit, and inline where they don't"

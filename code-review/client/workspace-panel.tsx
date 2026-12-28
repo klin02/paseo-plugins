@@ -5,6 +5,8 @@ import type { ReactElement } from "react";
 
 import {
   busySendBehaviorOf,
+  defaultDiffModeOf,
+  defaultExplanationPlacementOf,
   enterBehaviorOf,
   layoutSettings,
   verificationDelegationOf,
@@ -37,7 +39,12 @@ function usePanelSettings(): PanelSettings | undefined {
 
 // Unified local AI-explained Code Review panel with built-in per-commit branch inspection per
 // subdirectory section (strictly local, never touching GitHub).
-export function ChangesPanel({ workspaceId, theme }: PluginWorkspacePanelProps): ReactElement {
+export function ChangesPanel({
+  workspaceId,
+  host,
+  navigation,
+  theme,
+}: PluginWorkspacePanelProps): ReactElement {
   const directory = useWorkspace(workspaceId, (workspace) => workspace.directory);
   const settings = usePanelSettings();
 
@@ -46,6 +53,12 @@ export function ChangesPanel({ workspaceId, theme }: PluginWorkspacePanelProps):
   }
 
   const { view, layout } = settings;
+  const onOpenAgent =
+    navigation !== undefined
+      ? (agentId: string) => {
+          navigation.openAgent({ agentId, serverId: host.id });
+        }
+      : undefined;
 
   return (
     <FontSizesProvider settings={layout}>
@@ -57,8 +70,11 @@ export function ChangesPanel({ workspaceId, theme }: PluginWorkspacePanelProps):
                 workspaceId={workspaceId}
                 workspaceDirectory={directory}
                 hideWhitespace={view.hideWhitespace}
+                defaultDiffMode={defaultDiffModeOf(view)}
+                defaultExplanationPlacement={defaultExplanationPlacementOf(view)}
                 busySendBehavior={busySendBehaviorOf(view)}
                 delegationConfig={verificationDelegationOf(view)}
+                onOpenAgent={onOpenAgent}
                 theme={theme}
               />
             </EnterBehaviorContext>

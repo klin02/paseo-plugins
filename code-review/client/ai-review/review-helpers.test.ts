@@ -5,20 +5,28 @@ import {
   buildVerificationDelegationPrompt,
   buildVerificationFeedbackHint,
   busySendBehaviorOf,
+  defaultDiffModeOf,
+  defaultExplanationPlacementOf,
   verificationDelegationOf,
 } from "../../shared/settings";
 import {
   detectReviewUpdates,
   draftItemsOf,
+  formatBranchRangeLabel,
   formatReviewFeedbackPrompt,
   gitTargetsFromReview,
+  isAnnotationAwaitingReply,
+  isGlobalAwaitingReply,
+  isLineCommentAwaitingReply,
   isReviewQueueMessageFor,
   matchAnnotationsToHunks,
   parseManualGitTargetInput,
   parseReviewAssistantMessage,
   parseReviewFeedbackMessage,
   sectionGuideItemsOf,
+  shortSectionTabLabel,
   shouldSendOnKey,
+  sourceBadgeLabel,
   splitThreadReplies,
   summarizeReviewToolCall,
   unansweredSentFeedbackOf,
@@ -223,8 +231,44 @@ describe("detectReviewUpdates", () => {
     expect(detectReviewUpdates(base, resolvedOnly)).toEqual({
       updatedAnnotationIds: [],
       newAgentReplyAnnotationIds: [],
+      updatedCommentIds: [],
+      newAgentReplyCommentIds: [],
       updatedGlobal: false,
     });
+
+    // AI reply on a standalone line comment is also detected.
+    const withCommentBase: AiReviewDocument = {
+      ...base,
+      lineComments: [
+        {
+          id: "cmt-1",
+          sectionId: "sec-a",
+          path: "src/app.ts",
+          side: "new",
+          startLine: 15,
+          endLine: 15,
+          body: "这里注释精简一下",
+          createdAt: 5,
+          status: "sent",
+        },
+      ],
+    };
+    const withCommentReply: AiReviewDocument = {
+      ...withCommentBase,
+      lineComments: [
+        {
+          ...withCommentBase.lineComments[0]!,
+          resolved: true,
+          replies: [
+            { id: "rep-c1", author: "agent", body: "已精简", createdAt: 20, status: "sent" },
+          ],
+        },
+      ],
+    };
+    const cmtUpdates = detectReviewUpdates(withCommentBase, withCommentReply);
+
+    expect(cmtUpdates.updatedCommentIds).toEqual(["cmt-1"]);
+    expect(cmtUpdates.newAgentReplyCommentIds).toEqual(["cmt-1"]);
   });
 });
 
@@ -544,6 +588,154 @@ describe("queue coalescing and unanswered feedback reminders", () => {
     expect(summary.globalBodies).toEqual(["还有一个未答复的全局建议"]);
   });
 
+  it("identifies annotations and global threads awaiting an AI reply", () => {
+    expect(isAnnotationAwaitingReply(sampleAnnotation({}))).toBe(false);
+    expect(
+      isAnnotationAwaitingReply(
+        sampleAnnotation({
+          replies: [
+            { id: "d1", author: "user", body: "还没发", createdAt: 1, status: "draft" },
+          ],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isAnnotationAwaitingReply(
+        sampleAnnotation({
+          replies: [
+            { id: "s1", author: "user", body: "已发等回复", createdAt: 2, status: "sent" },
+          ],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isAnnotationAwaitingReply(
+        sampleAnnotation({
+          replies: [
+            { id: "s1", author: "user", body: "已发等回复", createdAt: 2, status: "sent" },
+            { id: "d2", author: "user", body: "补充草稿", createdAt: 3, status: "draft" },
+          ],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isAnnotationAwaitingReply(
+        sampleAnnotation({
+          replies: [
+            { id: "s1", author: "user", body: "问题", createdAt: 2, status: "sent" },
+            { id: "a1", author: "agent", body: "已处理", createdAt: 3, status: "sent" },
+          ],
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isAnnotationAwaitingReply(
+        sampleAnnotation({
+          resolved: true,
+          replies: [
+            { id: "s1", author: "user", body: "已发", createdAt: 2, status: "sent" },
+          ],
+        }),
+      ),
+    ).toBe(false);
+
+    expect(isGlobalAwaitingReply(baseReview)).toBe(true);
+    expect(
+      isGlobalAwaitingReply({
+        ...baseReview,
+        generalReplies: [
+          ...baseReview.generalReplies,
+          { id: "g4", author: "agent", body: "全局已回复", createdAt: 200, status: "sent" },
+        ],
+      }),
+    ).toBe(false);
+
+    expect(
+      isLineCommentAwaitingReply({
+        id: "cmt-1",
+        sectionId: "sec-a",
+        path: "a.scala",
+        side: "new",
+        startLine: 10,
+        endLine: 10,
+        body: "未发草稿",
+        createdAt: 1,
+        status: "draft",
+      }),
+    ).toBe(false);
+    expect(
+      isLineCommentAwaitingReply({
+        id: "cmt-2",
+        sectionId: "sec-a",
+        path: "a.scala",
+        side: "new",
+        startLine: 10,
+        endLine: 10,
+        body: "已发等 AI 回复",
+        createdAt: 1,
+        status: "sent",
+      }),
+    ).toBe(true);
+    expect(
+      isLineCommentAwaitingReply({
+        id: "cmt-3",
+        sectionId: "sec-a",
+        path: "a.scala",
+        side: "new",
+        startLine: 10,
+        endLine: 10,
+        body: "AI 已解决",
+        createdAt: 1,
+        status: "sent",
+        resolved: true,
+        replies: [{ id: "r1", author: "agent", body: "已处理", createdAt: 2, status: "sent" }],
+      }),
+    ).toBe(false);
+
+    expect(
+      shortSectionTabLabel({
+        id: "u",
+        label: "Utility#170 — VerificationLayers API & 工具类分层隔离",
+        directory: "XiangShan/utility",
+        source: { kind: "working" },
+      }),
+    ).toBe("Utility#170");
+    expect(
+      shortSectionTabLabel({
+        id: "d",
+        label: "my-repo",
+        directory: "my-repo",
+        source: { kind: "working" },
+      }),
+    ).toBe("my-repo");
+    expect(
+      shortSectionTabLabel({
+        id: "dt",
+        label: "OpenXiangShan/difftest#1081 (OPEN) — 单 SOC_GATED_CLK 复用",
+        directory: "jobs/20261216-pr-cleanup/difftest-50m",
+        source: { kind: "working" },
+      }),
+    ).toBe("difftest#1081");
+
+    expect(
+      formatBranchRangeLabel(
+        "da4612734aa12bef10789ca8e1ad085e24c3fd91",
+        "feat-sim-verification-layers",
+        "feat-sim-verification-layers",
+      ),
+    ).toBe("feat-sim-verification-layers");
+    expect(
+      formatBranchRangeLabel("origin/master", "feat-sim-verification-layers"),
+    ).toBe("origin/master..feat-sim-verification-layers");
+    expect(
+      sourceBadgeLabel({
+        kind: "range",
+        from: "da4612734aa12bef10789ca8e1ad085e24c3fd91",
+        to: "WORKTREE",
+      }),
+    ).toBe("分支改动");
+  });
+
   it("builds verification subagent delegation prompts for same, profile, provider, custom, and disabled", () => {
     const def = verificationDelegationOf({});
 
@@ -576,6 +768,12 @@ describe("queue coalescing and unanswered feedback reminders", () => {
     expect(busySendBehaviorOf({})).toBe("steer");
     expect(busySendBehaviorOf({ busySendBehavior: "queue" })).toBe("queue");
     expect(busySendBehaviorOf({ busySendBehavior: "interrupt" })).toBe("interrupt");
+
+    expect(defaultDiffModeOf({})).toBe("inline");
+    expect(defaultDiffModeOf({ defaultDiffMode: "auto" })).toBe("auto");
+    expect(defaultDiffModeOf({ defaultDiffMode: "split" })).toBe("split");
+    expect(defaultExplanationPlacementOf({})).toBe("inline");
+    expect(defaultExplanationPlacementOf({ defaultExplanationPlacement: "beside" })).toBe("beside");
   });
 
   it("derives Local Git targets from review sections and parses manual worktree/ref inputs", () => {

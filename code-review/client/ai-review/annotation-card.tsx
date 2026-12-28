@@ -26,7 +26,7 @@ import type { EnterBehavior } from "../../shared/settings";
 import { FontSizesContext } from "../fonts";
 import { useKeys } from "../keyboard";
 import { tintOf } from "../tints";
-import { scrollElementIntoContainer, useStuckAtBottom } from "../web";
+import { scrollElementIntoContainer, useStuckAtBottom, useVisibleDwell } from "../web";
 import {
   categoryMeta,
   formatLineRange,
@@ -76,10 +76,12 @@ export interface AnnotationCardProps {
   highlighted: boolean;
   hasUnreadUpdate: boolean;
   hasNewAgentReply: boolean;
+  awaitingReply?: boolean | undefined;
   draftText: string;
   savingDraft: boolean;
   sending: boolean;
   onSelect: () => void;
+  onMarkRead?: (() => void) | undefined;
   onToggleResolved: (resolved: boolean) => void;
   onChangeDraftText: (text: string) => void;
   onSendImmediateReply: () => Promise<void>;
@@ -184,10 +186,12 @@ export function AnnotationCard({
   highlighted,
   hasUnreadUpdate,
   hasNewAgentReply,
+  awaitingReply = false,
   draftText,
   savingDraft,
   sending,
   onSelect,
+  onMarkRead,
   onToggleResolved,
   onChangeDraftText,
   onSendImmediateReply,
@@ -231,6 +235,7 @@ export function AnnotationCard({
   }, [isSticky, ensureComposerInView]);
 
   useStuckAtBottom(composerBoxId, isSticky ? 8 : undefined);
+  useVisibleDwell(cardAnchorId, scrollContainerId, hasUnreadUpdate, onMarkRead, 1200);
 
   useEffect(() => {
     if (hasUnreadUpdate) {
@@ -280,6 +285,8 @@ export function AnnotationCard({
     [historyReplies],
   );
   const hasDraft = draftText.trim().length > 0;
+  // When AI has an unread reply/update, cancel muted gray styling and checked checkmark visually.
+  const showResolved = annotation.resolved && !hasUnreadUpdate;
 
   const styles = useMemo(
     () =>
@@ -300,7 +307,7 @@ export function AnnotationCard({
                 : theme.colors.border,
           borderLeftColor: hasUnreadUpdate
             ? theme.colors.statusSuccess
-            : annotation.resolved
+            : showResolved
               ? theme.colors.statusSuccess
               : accent,
           backgroundColor: hasUnreadUpdate
@@ -308,7 +315,7 @@ export function AnnotationCard({
             : highlighted
               ? (tintOf(processColor(theme.colors.accent), 0.06) ?? theme.colors.surface1)
               : theme.colors.surface1,
-          opacity: annotation.resolved && collapsed && !hasUnreadUpdate ? 0.78 : 1,
+          opacity: showResolved && collapsed ? 0.78 : 1,
         },
         headerRow: {
           flexDirection: "row",
@@ -401,6 +408,18 @@ export function AnnotationCard({
           fontSize: fonts.small,
           fontWeight: "700",
           color: theme.colors.statusSuccess,
+        },
+        awaitingBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
+        },
+        awaitingBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
         },
         title: {
           fontSize: fonts.text,
@@ -515,7 +534,7 @@ export function AnnotationCard({
       focused,
       isSticky,
       hasDraft,
-      annotation.resolved,
+      showResolved,
       collapsed,
     ],
   );
@@ -592,6 +611,11 @@ export function AnnotationCard({
               </Text>
             </View>
           ) : null}
+          {awaitingReply ? (
+            <View style={styles.awaitingBadge}>
+              <Text style={styles.awaitingBadgeText}>待回复</Text>
+            </View>
+          ) : null}
           {collapsed && collapsedPreview.length > 0 ? (
             <Text style={styles.collapsedPreview} numberOfLines={1}>
               {collapsedPreview}
@@ -601,26 +625,27 @@ export function AnnotationCard({
         <View style={styles.headerActions}>
           <Pressable
             accessibilityRole="checkbox"
-            accessibilityState={{ checked: annotation.resolved }}
+            accessibilityState={{ checked: showResolved }}
             style={styles.resolveCheckBtn}
             onPress={() => {
-              const nextResolved = !annotation.resolved;
+              const nextResolved = !showResolved;
 
+              onMarkRead?.();
               setCollapsed(nextResolved);
               onToggleResolved(nextResolved);
             }}
           >
             <View
-              style={[styles.checkboxBox, annotation.resolved && styles.checkboxBoxChecked]}
+              style={[styles.checkboxBox, showResolved && styles.checkboxBoxChecked]}
             >
-              {annotation.resolved ? (
+              {showResolved ? (
                 <Icon name="Check" size={10} color={theme.colors.surface0} />
               ) : null}
             </View>
             <Text
               style={[
                 styles.mutedBtnText,
-                annotation.resolved
+                showResolved
                   ? { color: theme.colors.statusSuccess, fontWeight: "600" }
                   : null,
               ]}
@@ -633,6 +658,7 @@ export function AnnotationCard({
             accessibilityLabel={collapsed ? "展开解释卡片" : "折叠解释卡片"}
             style={styles.mutedBtn}
             onPress={() => {
+              onMarkRead?.();
               setCollapsed((now) => !now);
             }}
           >
@@ -713,6 +739,7 @@ export function AnnotationCard({
 
                   isFocusedRef.current = true;
                   setFocused(true);
+                  onMarkRead?.();
                   onSelect();
                   onActivateReply(annotation.id);
                   ensureComposerInView.ensure();
@@ -791,14 +818,34 @@ export function AnnotationCard({
 
 export function LineCommentCard({
   comment,
+  hasUnreadUpdate = false,
+  hasNewAgentReply = false,
+  awaitingReply = false,
+  draftText = "",
+  savingDraft = false,
   sending,
+  onMarkRead,
+  onToggleResolved,
+  onChangeDraftText,
+  onSendFollowUpReply,
+  onDeleteReply,
   onEdit,
   onDelete,
   onSendImmediate,
   theme,
 }: {
   comment: LineComment;
+  hasUnreadUpdate?: boolean | undefined;
+  hasNewAgentReply?: boolean | undefined;
+  awaitingReply?: boolean | undefined;
+  draftText?: string | undefined;
+  savingDraft?: boolean | undefined;
   sending: boolean;
+  onMarkRead?: (() => void) | undefined;
+  onToggleResolved: (resolved: boolean) => void;
+  onChangeDraftText?: ((text: string) => void) | undefined;
+  onSendFollowUpReply?: (() => Promise<void>) | undefined;
+  onDeleteReply?: ((replyId: string) => Promise<void>) | undefined;
   onEdit: (body: string) => Promise<void>;
   onDelete: () => Promise<void>;
   onSendImmediate: () => Promise<void>;
@@ -809,12 +856,84 @@ export function LineCommentCard({
   const scrollContainerId = useContext(ScrollContainerIdContext);
   const editInputId = useId();
   const editBoxId = useId();
+  const replyInputId = useId();
+  const replyBoxId = useId();
+  const replyInputRef = useRef<NativeTextInput>(null);
   const cardAnchorId =
     scrollContainerId !== null ? `${scrollContainerId}__cmt:${comment.id}` : undefined;
   const ensureEditInView = useEnsureBoxInView(editBoxId);
+  const ensureReplyInView = useEnsureBoxInView(replyBoxId);
   const [editing, setEditing] = useState(false);
   const [editFocused, setEditFocused] = useState(false);
+  const [replyFocused, setReplyFocused] = useState(false);
+  const [showEarlierReplies, setShowEarlierReplies] = useState(false);
+  const [busyFollowUp, setBusyFollowUp] = useState(false);
   const [text, setText] = useState(comment.body);
+  const isResolved = comment.resolved === true;
+  const hasDraft = draftText.trim().length > 0;
+  const showResolved = isResolved && !hasUnreadUpdate;
+  const [collapsed, setCollapsed] = useState(isResolved && !hasUnreadUpdate && !hasDraft);
+  const prevResolvedRef = useRef(isResolved);
+
+  useVisibleDwell(cardAnchorId, scrollContainerId, hasUnreadUpdate, onMarkRead, 1200);
+
+  useEffect(() => {
+    if (hasUnreadUpdate) {
+      setCollapsed(false);
+    }
+  }, [hasUnreadUpdate]);
+
+  useEffect(() => {
+    const wasResolved = prevResolvedRef.current;
+
+    prevResolvedRef.current = isResolved;
+
+    if (wasResolved === isResolved) {
+      return;
+    }
+
+    if (isResolved) {
+      if (!hasUnreadUpdate && !hasDraft) {
+        setCollapsed(true);
+      }
+    } else {
+      setCollapsed(false);
+    }
+  }, [isResolved, hasUnreadUpdate, hasDraft]);
+
+  const historyReplies = useMemo(
+    () => (comment.replies ?? []).filter((rep) => !(rep.author === "user" && rep.status === "draft")),
+    [comment.replies],
+  );
+  const { earlier: earlierReplies, visible: visibleReplies } = useMemo(
+    () => splitThreadReplies(historyReplies),
+    [historyReplies],
+  );
+  const collapsedPreview = useMemo(() => {
+    const firstLine = comment.body
+      .split("\n")
+      .map((line) => line.replace(/^#+\s*/u, "").trim())
+      .find((line) => line.length > 0);
+
+    return firstLine ?? "";
+  }, [comment.body]);
+
+  async function submitFollowUp(): Promise<void> {
+    if (!hasDraft || busyFollowUp || sending || onSendFollowUpReply === undefined) {
+      return;
+    }
+
+    ensureReplyInView.cancel();
+    replyInputRef.current?.blur();
+    setReplyFocused(false);
+    setBusyFollowUp(true);
+
+    try {
+      await onSendFollowUpReply();
+    } finally {
+      setBusyFollowUp(false);
+    }
+  }
 
   useKeys(editInputId, (event) => {
     if (!editing || !shouldSendOnKey(event, enterBehavior)) {
@@ -832,19 +951,44 @@ export function LineCommentCard({
     return true;
   });
 
+  useKeys(replyInputId, (event) => {
+    if (!shouldSendOnKey(event, enterBehavior)) {
+      return false;
+    }
+
+    if (hasDraft && !busyFollowUp && !sending) {
+      void submitFollowUp();
+    }
+
+    return true;
+  });
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
         card: {
-          gap: 6,
-          padding: 10,
+          gap: collapsed ? 0 : 8,
+          paddingHorizontal: 10,
+          paddingVertical: collapsed ? 7 : 10,
           borderRadius: 8,
           borderWidth: 1,
           borderLeftWidth: 3,
-          borderColor: theme.colors.border,
-          borderLeftColor:
-            comment.status === "draft" ? theme.colors.statusWarning : theme.colors.foregroundMuted,
-          backgroundColor: theme.colors.surface1,
+          borderColor: hasUnreadUpdate
+            ? theme.colors.statusSuccess
+            : hasDraft
+              ? (tintOf(processColor(theme.colors.statusWarning), 0.55) ?? theme.colors.border)
+              : theme.colors.border,
+          borderLeftColor: hasUnreadUpdate
+            ? theme.colors.statusSuccess
+            : showResolved
+              ? theme.colors.statusSuccess
+              : comment.status === "draft"
+                ? theme.colors.statusWarning
+                : theme.colors.statusWarning,
+          backgroundColor: hasUnreadUpdate
+            ? (tintOf(processColor(theme.colors.statusSuccess), 0.06) ?? theme.colors.surface1)
+            : theme.colors.surface1,
+          opacity: showResolved && collapsed ? 0.78 : 1,
         },
         head: {
           flexDirection: "row",
@@ -852,16 +996,95 @@ export function LineCommentCard({
           justifyContent: "space-between",
           gap: 6,
         },
+        headMain: {
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: collapsed ? "nowrap" : "wrap",
+          gap: 6,
+        },
         tag: {
           fontSize: fonts.small,
           fontWeight: "600",
-          color:
-            comment.status === "draft" ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+          color: showResolved
+            ? theme.colors.statusSuccess
+            : comment.status === "draft"
+              ? theme.colors.statusWarning
+              : theme.colors.foregroundMuted,
         },
         range: { fontSize: fonts.small, color: theme.colors.foregroundMuted },
-        actions: { flexDirection: "row", alignItems: "center", gap: 8 },
+        updatedBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusSuccess), 0.18) ?? theme.colors.surface0,
+        },
+        updatedBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusSuccess,
+        },
+        awaitingBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
+        },
+        awaitingBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
+        },
+        collapsedPreview: {
+          flex: 1,
+          minWidth: 0,
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
+        actions: { flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 },
+        resolveCheckBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 5,
+          paddingVertical: 2,
+          borderRadius: 4,
+        },
+        checkboxBox: {
+          width: 14,
+          height: 14,
+          borderRadius: 3,
+          borderWidth: 1.5,
+          borderColor: theme.colors.foregroundMuted,
+          backgroundColor: theme.colors.surface0,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        checkboxBoxChecked: {
+          borderColor: theme.colors.statusSuccess,
+          backgroundColor: theme.colors.statusSuccess,
+        },
         actionText: { fontSize: fonts.small, color: theme.colors.foregroundMuted },
         sendText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.accent },
+        repliesWrap: { gap: 6 },
+        earlierToggle: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 8,
+          paddingVertical: 5,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        earlierToggleText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+        },
         input: {
           minHeight: 54,
           padding: 6,
@@ -872,29 +1095,89 @@ export function LineCommentCard({
           backgroundColor: theme.colors.surface0,
           fontSize: fonts.commentText,
         },
-        btnRow: { flexDirection: "row", justifyContent: "flex-end", gap: 8 },
+        replyInput: {
+          minHeight: 36,
+          paddingHorizontal: 8,
+          paddingVertical: 6,
+          borderWidth: 1,
+          borderRadius: 6,
+          borderColor: replyFocused
+            ? theme.colors.accent
+            : hasDraft
+              ? (tintOf(processColor(theme.colors.statusWarning), 0.6) ?? theme.colors.border)
+              : theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          color: theme.colors.foreground,
+          fontSize: fonts.commentText,
+        },
+        composerFooter: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        },
+        statusHint: {
+          fontSize: fonts.small,
+          color: hasDraft ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+        },
+        btnRow: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 8 },
         saveBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
           paddingHorizontal: 10,
           paddingVertical: 4,
           borderRadius: 4,
           backgroundColor: theme.colors.accent,
         },
         saveText: { fontSize: fonts.small, fontWeight: "600", color: theme.colors.surface0 },
+        disabled: { opacity: 0.45 },
       }),
-    [theme, fonts, comment.status],
+    [theme, fonts, comment.status, collapsed, hasUnreadUpdate, showResolved, hasDraft, replyFocused],
   );
 
   return (
     <View nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.head}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Pressable
+          accessibilityRole="button"
+          style={styles.headMain}
+          onPress={() => {
+            onMarkRead?.();
+
+            if (collapsed) {
+              setCollapsed(false);
+            }
+          }}
+        >
           <Text style={styles.tag}>
-            {comment.status === "draft" ? "行内意见 · 将随全局一起发" : "行内意见 · 已发回原对话"}
+            {comment.status === "draft"
+              ? "行内意见 · 将随全局一起发"
+              : showResolved
+                ? "行内意见 · 已解决"
+                : "行内意见 · 已发回原对话"}
           </Text>
           <Text style={styles.range}>
             {formatLineRange(comment.startLine, comment.endLine, comment.side)}
           </Text>
-        </View>
+          {hasUnreadUpdate ? (
+            <View style={styles.updatedBadge}>
+              <Text style={styles.updatedBadgeText}>
+                {hasNewAgentReply ? "AI 有新回复" : "AI 已更新"}
+              </Text>
+            </View>
+          ) : null}
+          {awaitingReply ? (
+            <View style={styles.awaitingBadge}>
+              <Text style={styles.awaitingBadgeText}>待回复</Text>
+            </View>
+          ) : null}
+          {collapsed && collapsedPreview.length > 0 ? (
+            <Text style={styles.collapsedPreview} numberOfLines={1}>
+              {collapsedPreview}
+            </Text>
+          ) : null}
+        </Pressable>
         {!editing ? (
           <View style={styles.actions}>
             {comment.status === "draft" ? (
@@ -919,7 +1202,36 @@ export function LineCommentCard({
                   <Text style={styles.actionText}>编辑</Text>
                 </Pressable>
               </>
-            ) : null}
+            ) : (
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: showResolved }}
+                style={styles.resolveCheckBtn}
+                onPress={() => {
+                  const nextResolved = !showResolved;
+
+                  onMarkRead?.();
+                  setCollapsed(nextResolved);
+                  onToggleResolved(nextResolved);
+                }}
+              >
+                <View style={[styles.checkboxBox, showResolved && styles.checkboxBoxChecked]}>
+                  {showResolved ? (
+                    <Icon name="Check" size={10} color={theme.colors.surface0} />
+                  ) : null}
+                </View>
+                <Text
+                  style={[
+                    styles.actionText,
+                    showResolved
+                      ? { color: theme.colors.statusSuccess, fontWeight: "600" }
+                      : null,
+                  ]}
+                >
+                  已解决
+                </Text>
+              </Pressable>
+            )}
             <Pressable
               accessibilityRole="button"
               disabled={sending}
@@ -929,11 +1241,27 @@ export function LineCommentCard({
             >
               <Text style={styles.actionText}>删除</Text>
             </Pressable>
+            {comment.status === "sent" ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={collapsed ? "展开行内意见" : "折叠行内意见"}
+                onPress={() => {
+                  onMarkRead?.();
+                  setCollapsed((now) => !now);
+                }}
+              >
+                <Icon
+                  name={collapsed ? "ChevronRight" : "ChevronDown"}
+                  size={14}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
       </View>
 
-      {editing ? (
+      {collapsed ? null : editing ? (
         <View nativeID={editBoxId} style={{ gap: 6 }}>
           <View nativeID={editInputId}>
             <TextInput
@@ -986,7 +1314,126 @@ export function LineCommentCard({
           </View>
         </View>
       ) : (
-        <Markdown>{comment.body}</Markdown>
+        <>
+          <Markdown>{comment.body}</Markdown>
+
+          {historyReplies.length > 0 ? (
+            <View style={styles.repliesWrap}>
+              {earlierReplies.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.earlierToggle}
+                  onPress={() => {
+                    setShowEarlierReplies((open) => !open);
+                  }}
+                >
+                  <Icon
+                    name={showEarlierReplies ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={styles.earlierToggleText}>
+                    {showEarlierReplies
+                      ? `收起更早的 ${String(earlierReplies.length)} 条历史对话`
+                      : `展开更早的 ${String(earlierReplies.length)} 条历史对话`}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {showEarlierReplies
+                ? earlierReplies.map((rep) => (
+                    <HistoryReplyRow
+                      key={rep.id}
+                      reply={rep}
+                      sending={sending}
+                      onDelete={() =>
+                        onDeleteReply !== undefined ? onDeleteReply(rep.id) : Promise.resolve()
+                      }
+                      theme={theme}
+                    />
+                  ))
+                : null}
+              {visibleReplies.map((rep) => (
+                <HistoryReplyRow
+                  key={rep.id}
+                  reply={rep}
+                  sending={sending}
+                  onDelete={() =>
+                    onDeleteReply !== undefined ? onDeleteReply(rep.id) : Promise.resolve()
+                  }
+                  theme={theme}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          {comment.status === "sent" &&
+          onChangeDraftText !== undefined &&
+          onSendFollowUpReply !== undefined ? (
+            <View nativeID={replyBoxId} style={{ gap: 6, paddingTop: 4 }}>
+              <View nativeID={replyInputId}>
+                <TextInput
+                  ref={replyInputRef}
+                  multiline
+                  value={draftText}
+                  onChangeText={onChangeDraftText}
+                  onFocus={() => {
+                    setReplyFocused(true);
+                    onMarkRead?.();
+                    ensureReplyInView.ensure();
+                  }}
+                  onContentSizeChange={() => {
+                    if (replyFocused) {
+                      ensureReplyInView.ensure();
+                    }
+                  }}
+                  onBlur={() => {
+                    setReplyFocused(false);
+                    ensureReplyInView.cancel();
+                  }}
+                  style={styles.replyInput}
+                  placeholder={
+                    enterBehavior === "send"
+                      ? "继续追问，Enter 立即发送，Shift+Enter 换行…"
+                      : "继续追问，Enter 换行，Ctrl/⌘+Enter 立即发送…"
+                  }
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                />
+              </View>
+              <View style={styles.composerFooter}>
+                <Text style={styles.statusHint}>
+                  {hasDraft ? (savingDraft ? "准备发送…" : "已填写 · 将随全局一起发送") : ""}
+                </Text>
+                <View style={styles.btnRow}>
+                  {hasDraft ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busyFollowUp || sending}
+                      onPress={() => {
+                        onChangeDraftText("");
+                      }}
+                    >
+                      <Text style={styles.actionText}>清空</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busyFollowUp || sending || !hasDraft}
+                    style={[
+                      styles.saveBtn,
+                      (busyFollowUp || sending || !hasDraft) && styles.disabled,
+                    ]}
+                    onPress={() => {
+                      void submitFollowUp();
+                    }}
+                  >
+                    <Icon name="Send" size={12} color={theme.colors.surface0} />
+                    <Text style={styles.saveText}>立即发送</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          ) : null}
+        </>
       )}
     </View>
   );

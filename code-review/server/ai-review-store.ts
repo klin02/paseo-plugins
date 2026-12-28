@@ -81,6 +81,13 @@ export interface UpdateReviewInput {
         resolve?: boolean | undefined;
       }[]
     | undefined;
+  commentReplies?:
+    | {
+        commentId: string;
+        body: string;
+        resolve?: boolean | undefined;
+      }[]
+    | undefined;
   globalReply?: string | undefined;
 }
 
@@ -111,6 +118,7 @@ function normalizeGitTarget(git: NonNullable<ReviewSection["git"]>): ReviewSecti
 
 function normalizeSection(section: ReviewSection): ReviewSection {
   const normalizedGit = section.git !== undefined ? normalizeGitTarget(section.git) : undefined;
+  const prUrl = section.prUrl?.trim();
 
   return {
     id: section.id.trim(),
@@ -118,6 +126,7 @@ function normalizeSection(section: ReviewSection): ReviewSection {
     directory: section.directory.trim() || ".",
     source: section.source,
     ...(normalizedGit !== undefined ? { git: normalizedGit } : {}),
+    ...(prUrl !== undefined && prUrl.length > 0 ? { prUrl } : {}),
     ...(section.files !== undefined
       ? { files: section.files.map((item) => normalizePath(item.trim())).filter(Boolean) }
       : {}),
@@ -350,24 +359,84 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       annotationMap.set(built.id, built);
     }
 
+    const lineCommentMap = new Map(existing.lineComments.map((cmt) => [cmt.id, cmt] as const));
+
+    const appendAgentReplyToAnnotation = (
+      target: ReviewAnnotation,
+      body: string,
+      resolve: boolean | undefined,
+    ) => {
+      const nextReply: ThreadReply = {
+        id: `rep_${randomUUID().slice(0, 8)}`,
+        author: "agent",
+        body,
+        createdAt: now,
+        status: "sent",
+      };
+
+      // If an already-resolved item gets a new AI reply, reopen it so gray styling and checkmark
+      // are cancelled until the user confirms again; for unresolved items honor `resolve`.
+      const nextResolved = target.resolved ? false : (resolve ?? false);
+
+      annotationMap.set(target.id, {
+        ...target,
+        resolved: nextResolved,
+        updatedAt: now,
+        replies: [...target.replies, nextReply],
+      });
+    };
+
+    const appendAgentReplyToComment = (
+      target: LineComment,
+      body: string,
+      resolve: boolean | undefined,
+    ) => {
+      const nextReply: ThreadReply = {
+        id: `rep_${randomUUID().slice(0, 8)}`,
+        author: "agent",
+        body,
+        createdAt: now,
+        status: "sent",
+      };
+      const wasResolved = target.resolved === true;
+      const nextResolved = wasResolved ? false : (resolve ?? false);
+
+      lineCommentMap.set(target.id, {
+        ...target,
+        status: "sent",
+        resolved: nextResolved,
+        updatedAt: now,
+        replies: [...(target.replies ?? []), nextReply],
+      });
+    };
+
     for (const reply of input.aiReplies ?? []) {
-      const target = annotationMap.get(reply.annotationId);
+      const targetAnn = annotationMap.get(reply.annotationId);
 
-      if (target !== undefined) {
-        const nextReply: ThreadReply = {
-          id: `rep_${randomUUID().slice(0, 8)}`,
-          author: "agent",
-          body: reply.body,
-          createdAt: now,
-          status: "sent",
-        };
+      if (targetAnn !== undefined) {
+        appendAgentReplyToAnnotation(targetAnn, reply.body, reply.resolve);
+        continue;
+      }
 
-        annotationMap.set(target.id, {
-          ...target,
-          resolved: reply.resolve ?? target.resolved,
-          updatedAt: now,
-          replies: [...target.replies, nextReply],
-        });
+      const targetCmt = lineCommentMap.get(reply.annotationId);
+
+      if (targetCmt !== undefined) {
+        appendAgentReplyToComment(targetCmt, reply.body, reply.resolve);
+      }
+    }
+
+    for (const reply of input.commentReplies ?? []) {
+      const targetCmt = lineCommentMap.get(reply.commentId);
+
+      if (targetCmt !== undefined) {
+        appendAgentReplyToComment(targetCmt, reply.body, reply.resolve);
+        continue;
+      }
+
+      const targetAnn = annotationMap.get(reply.commentId);
+
+      if (targetAnn !== undefined) {
+        appendAgentReplyToAnnotation(targetAnn, reply.body, reply.resolve);
       }
     }
 
@@ -393,6 +462,7 @@ export async function updateAiReview(input: UpdateReviewInput): Promise<AiReview
       summary: input.summary ?? existing.summary,
       sections: [...sectionMap.values()],
       annotations: [...annotationMap.values()],
+      lineComments: [...lineCommentMap.values()],
       generalReplies: nextGeneralReplies,
       updatedAt: now,
     };
@@ -678,6 +748,106 @@ function applyReplyAction(
         },
       };
     }
+
+    case "toggle-line-comment-resolved": {
+      return {
+        review: {
+          ...review,
+          updatedAt: now,
+          lineComments: review.lineComments.map((item) =>
+            item.id === action.commentId
+              ? { ...item, resolved: action.resolved, updatedAt: now }
+              : item,
+          ),
+        },
+      };
+    }
+
+    case "set-line-comment-draft": {
+      const trimmed = action.body.trim();
+      let draftId: string | undefined;
+
+      const nextComments = review.lineComments.map((cmt) => {
+        if (cmt.id !== action.commentId) {
+          return cmt;
+        }
+
+        const replies = cmt.replies ?? [];
+        const existingDraft = replies.find(
+          (rep) => rep.author === "user" && rep.status === "draft",
+        );
+
+        if (trimmed.length === 0) {
+          if (existingDraft === undefined) {
+            return cmt;
+          }
+
+          return {
+            ...cmt,
+            updatedAt: now,
+            replies: replies.filter(
+              (rep) => !(rep.author === "user" && rep.status === "draft"),
+            ),
+          };
+        }
+
+        if (existingDraft !== undefined) {
+          draftId = existingDraft.id;
+
+          return {
+            ...cmt,
+            updatedAt: now,
+            replies: replies.map((rep) =>
+              rep.id === existingDraft.id ? { ...rep, body: trimmed } : rep,
+            ),
+          };
+        }
+
+        draftId = `rep_${randomUUID().slice(0, 8)}`;
+
+        return {
+          ...cmt,
+          updatedAt: now,
+          replies: [
+            ...replies,
+            {
+              id: draftId,
+              author: "user" as const,
+              body: trimmed,
+              createdAt: now,
+              status: "draft" as const,
+            },
+          ],
+        };
+      });
+
+      return {
+        ...(draftId !== undefined ? { createdId: draftId } : {}),
+        review: {
+          ...review,
+          updatedAt: now,
+          lineComments: nextComments,
+        },
+      };
+    }
+
+    case "delete-line-comment-reply": {
+      return {
+        review: {
+          ...review,
+          updatedAt: now,
+          lineComments: review.lineComments.map((cmt) =>
+            cmt.id === action.commentId
+              ? {
+                  ...cmt,
+                  updatedAt: now,
+                  replies: (cmt.replies ?? []).filter((rep) => rep.id !== action.replyId),
+                }
+              : cmt,
+          ),
+        },
+      };
+    }
   }
 }
 
@@ -740,15 +910,40 @@ export async function handleAiReviewMarkSent({
     const updatedReview: AiReviewDocument = {
       ...existing,
       updatedAt: now,
-      annotations: existing.annotations.map((ann) => ({
-        ...ann,
-        replies: ann.replies.map((rep) =>
-          sentReplies.has(rep.id) ? { ...rep, status: "sent" } : rep,
-        ),
-      })),
-      lineComments: existing.lineComments.map((cmt) =>
-        sentComments.has(cmt.id) ? { ...cmt, status: "sent" } : cmt,
-      ),
+      annotations: existing.annotations.map((ann) => {
+        const hasNewlySent = ann.replies.some((rep) => sentReplies.has(rep.id));
+
+        return {
+          ...ann,
+          ...(hasNewlySent ? { resolved: false, updatedAt: now } : {}),
+          replies: ann.replies.map((rep) =>
+            sentReplies.has(rep.id) ? { ...rep, status: "sent" } : rep,
+          ),
+        };
+      }),
+      lineComments: existing.lineComments.map((cmt) => {
+        const commentSent = sentComments.has(cmt.id);
+        const existingReplies = cmt.replies ?? [];
+        const replySent = existingReplies.some((rep) => sentReplies.has(rep.id));
+
+        if (!commentSent && !replySent) {
+          return cmt;
+        }
+
+        return {
+          ...cmt,
+          status: "sent",
+          resolved: false,
+          updatedAt: now,
+          ...(existingReplies.length > 0
+            ? {
+                replies: existingReplies.map((rep) =>
+                  sentReplies.has(rep.id) ? { ...rep, status: "sent" } : rep,
+                ),
+              }
+            : {}),
+        };
+      }),
       generalReplies: nextGeneralReplies,
     };
 

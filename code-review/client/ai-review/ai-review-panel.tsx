@@ -1,10 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { openExternalUrl, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  Linking,
   Pressable,
   StyleSheet,
   Text,
@@ -19,10 +20,12 @@ import {
   aiReviewListRpc,
   aiReviewMarkSentRpc,
   aiReviewReplyRpc,
+  aiReviewSectionLinksRpc,
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
   type SectionGitTarget,
+  type SectionPrLink,
   type ThreadReply,
 } from "../../shared/ai-review";
 import {
@@ -36,7 +39,7 @@ import { useKeys } from "../keyboard";
 import { whileShown } from "../shown";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
-import { readStorageJson, writeStorageJson } from "../web";
+import { hasVisibleDwellSupport, readStorageJson, writeStorageJson } from "../web";
 import { ActiveReplyContext, EnterBehaviorContext } from "./annotation-card";
 import {
   categoryMeta,
@@ -44,8 +47,13 @@ import {
   draftItemsOf,
   formatLineRange,
   formatReviewFeedbackPrompt,
+  isAnnotationAwaitingReply,
+  isGlobalAwaitingReply,
+  isLineCommentAwaitingReply,
   isReviewQueueMessageFor,
+  reviewResolutionCounts,
   sectionSummaryCounts,
+  shortSectionTabLabel,
   shouldSendOnKey,
   sortedWalkthroughAnnotations,
   sourceBadgeLabel,
@@ -64,12 +72,23 @@ export interface AiReviewPanelProps {
   workspaceId: string;
   workspaceDirectory: string;
   hideWhitespace: boolean;
+  defaultDiffMode: DiffMode;
+  defaultExplanationPlacement: ExplanationPlacement;
   busySendBehavior: BusySendBehavior;
   delegationConfig: VerificationDelegationConfig;
+  onOpenAgent?: ((agentId: string) => void) | undefined;
   theme: PluginTheme;
 }
 
 const OVERVIEW_TAB = "__overview__";
+
+function openPrInBrowser(url: string): void {
+  if (typeof openExternalUrl === "function") {
+    void openExternalUrl(url);
+  } else {
+    void Linking.openURL(url);
+  }
+}
 
 interface PersistedDraftBundle {
   draftOverrides?: Record<string, string>;
@@ -194,12 +213,14 @@ function GlobalSummaryBanner({
   review,
   expanded,
   hasUnreadUpdate,
+  awaitingReply,
   onToggle,
   theme,
 }: {
   review: AiReviewDocument;
   expanded: boolean;
   hasUnreadUpdate: boolean;
+  awaitingReply: boolean;
   onToggle: () => void;
   theme: PluginTheme;
 }): ReactElement | null {
@@ -258,6 +279,18 @@ function GlobalSummaryBanner({
           fontWeight: "700",
           color: theme.colors.statusSuccess,
         },
+        awaitingBadge: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
+        },
+        awaitingBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
+        },
         body: {
           paddingHorizontal: 14,
           paddingBottom: 10,
@@ -286,6 +319,11 @@ function GlobalSummaryBanner({
             <Text style={styles.unreadBadgeText}>有新更新</Text>
           </View>
         ) : null}
+        {awaitingReply ? (
+          <View style={styles.awaitingBadge}>
+            <Text style={styles.awaitingBadgeText}>待回复</Text>
+          </View>
+        ) : null}
         {!expanded ? (
           <Text style={styles.preview} numberOfLines={1}>
             {preview}
@@ -309,16 +347,21 @@ function GlobalSummaryBanner({
 
 function OverviewTab({
   review,
+  prLinkBySectionId,
   onOpenSection,
+  onOpenPrUrl,
   onJumpToAnnotation,
   theme,
 }: {
   review: AiReviewDocument;
+  prLinkBySectionId: ReadonlyMap<string, SectionPrLink>;
   onOpenSection: (sectionId: string) => void;
+  onOpenPrUrl: (url: string) => void;
   onJumpToAnnotation: (sectionId: string, path: string, annotationId: string) => void;
   theme: PluginTheme;
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
+  const [walkthroughOpen, setWalkthroughOpen] = useState(false);
   const walkthrough = useMemo(() => sortedWalkthroughAnnotations(review), [review]);
   const sectionById = useMemo(
     () => new Map(review.sections.map((s) => [s.id, s] as const)),
@@ -413,6 +456,39 @@ function OverviewTab({
           fontSize: fonts.small,
           color: theme.colors.foregroundMuted,
         },
+        awaitingPill: {
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderRadius: 10,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface1,
+        },
+        awaitingPillText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
+        },
+        prLinkBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.45) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface0,
+        },
+        prLinkText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
+        walkthroughHead: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
       }),
     [theme, fonts],
   );
@@ -428,9 +504,17 @@ function OverviewTab({
       ) : null}
 
       <View style={styles.sectionGrid}>
-        <Text style={styles.heading}>涉及子目录 ({String(review.sections.length)})</Text>
+        <Text style={styles.heading}>涉及 PR / 子目录 ({String(review.sections.length)})</Text>
         {review.sections.map((section) => {
           const counts = sectionSummaryCounts(review, section);
+          const prLink = prLinkBySectionId.get(section.id);
+          const awaitingCount =
+            review.annotations.filter(
+              (ann) => ann.sectionId === section.id && isAnnotationAwaitingReply(ann),
+            ).length +
+            review.lineComments.filter(
+              (cmt) => cmt.sectionId === section.id && isLineCommentAwaitingReply(cmt),
+            ).length;
 
           return (
             <Pressable
@@ -442,7 +526,11 @@ function OverviewTab({
               }}
             >
               <View style={styles.sectionHead}>
-                <Icon name="Folder" size={15} color={theme.colors.accent} />
+                <Icon
+                  name={prLink !== undefined ? "GitPullRequest" : "Folder"}
+                  size={15}
+                  color={theme.colors.accent}
+                />
                 <Text style={styles.sectionTitle}>{section.label}</Text>
                 <View style={styles.monoPill}>
                   <Text style={styles.monoText}>{section.directory}</Text>
@@ -451,7 +539,27 @@ function OverviewTab({
                   <Text style={styles.monoText}>{sourceBadgeLabel(section.source)}</Text>
                 </View>
                 <View style={{ flex: 1 }} />
-                <Text style={styles.statText}>{String(counts.annotations)} 条解释</Text>
+                {prLink !== undefined ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.prLinkBtn}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      onOpenPrUrl(prLink.url);
+                    }}
+                  >
+                    <Text style={styles.prLinkText}>打开 PR</Text>
+                    <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                  </Pressable>
+                ) : null}
+                <Text style={styles.statText}>
+                  {String(counts.resolvedItems)}/{String(counts.totalItems)} 已解决
+                </Text>
+                {awaitingCount > 0 ? (
+                  <View style={styles.awaitingPill}>
+                    <Text style={styles.awaitingPillText}>{String(awaitingCount)} 待回复</Text>
+                  </View>
+                ) : null}
                 {counts.drafts > 0 ? (
                   <Text style={[styles.statText, { color: theme.colors.statusWarning }]}>
                     · {String(counts.drafts)} 待发
@@ -469,37 +577,61 @@ function OverviewTab({
 
       {walkthrough.length > 0 ? (
         <View style={styles.card}>
-          <Text style={styles.heading}>导览清单 ({String(walkthrough.length)} 条解释)</Text>
-          {walkthrough.map((ann, idx) => {
-            const sec = sectionById.get(ann.sectionId);
-            const meta = categoryMeta(ann.category);
+          <Pressable
+            accessibilityRole="button"
+            style={styles.walkthroughHead}
+            onPress={() => {
+              setWalkthroughOpen((open) => !open);
+            }}
+          >
+            <Icon
+              name={walkthroughOpen ? "ChevronDown" : "ChevronRight"}
+              size={15}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={styles.heading}>导览清单 ({String(walkthrough.length)} 条解释)</Text>
+          </Pressable>
+          {walkthroughOpen
+            ? walkthrough.map((ann, idx) => {
+                const sec = sectionById.get(ann.sectionId);
+                const meta = categoryMeta(ann.category);
+                const awaiting = isAnnotationAwaitingReply(ann);
 
-            return (
-              <Pressable
-                key={ann.id}
-                accessibilityRole="button"
-                style={styles.stepRow}
-                onPress={() => {
-                  onJumpToAnnotation(ann.sectionId, ann.path, ann.id);
-                }}
-              >
-                <View style={styles.stepNum}>
-                  <Text style={styles.stepNumText}>#{String(ann.order ?? idx + 1)}</Text>
-                </View>
-                <View style={{ flex: 1, gap: 3 }}>
-                  <Text style={styles.stepTitle}>
-                    {ann.title ?? `${ann.path} (${formatLineRange(ann.startLine, ann.endLine, ann.side)})`}
-                  </Text>
-                  <Text style={styles.stepMeta}>
-                    [{sec?.label ?? ann.sectionId}] {ann.path} ·{" "}
-                    {formatLineRange(ann.startLine, ann.endLine, ann.side)} · {meta.label}
-                    {ann.resolved ? " · 已解决" : ""}
-                  </Text>
-                </View>
-                <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            );
-          })}
+                return (
+                  <Pressable
+                    key={ann.id}
+                    accessibilityRole="button"
+                    style={styles.stepRow}
+                    onPress={() => {
+                      onJumpToAnnotation(ann.sectionId, ann.path, ann.id);
+                    }}
+                  >
+                    <View style={styles.stepNum}>
+                      <Text style={styles.stepNumText}>#{String(ann.order ?? idx + 1)}</Text>
+                    </View>
+                    <View style={{ flex: 1, gap: 3 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={[styles.stepTitle, { flexShrink: 1 }]} numberOfLines={1}>
+                          {ann.title ??
+                            `${ann.path} (${formatLineRange(ann.startLine, ann.endLine, ann.side)})`}
+                        </Text>
+                        {awaiting ? (
+                          <View style={styles.awaitingPill}>
+                            <Text style={styles.awaitingPillText}>待回复</Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={styles.stepMeta}>
+                        [{sec !== undefined ? shortSectionTabLabel(sec) : ann.sectionId}] {ann.path}{" "}
+                        · {formatLineRange(ann.startLine, ann.endLine, ann.side)} · {meta.label}
+                        {ann.resolved ? " · 已解决" : ""}
+                      </Text>
+                    </View>
+                    <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                );
+              })
+            : null}
         </View>
       ) : null}
     </ScrollView>
@@ -510,8 +642,11 @@ export function AiReviewPanel({
   workspaceId,
   workspaceDirectory,
   hideWhitespace,
+  defaultDiffMode,
+  defaultExplanationPlacement,
   busySendBehavior,
   delegationConfig,
+  onOpenAgent,
   theme,
 }: AiReviewPanelProps): ReactElement {
   const fonts = useContext(FontSizesContext);
@@ -522,6 +657,7 @@ export function AiReviewPanel({
   const queryClient = useQueryClient();
 
   const listReviews = useRpc(aiReviewListRpc);
+  const resolveSectionLinks = useRpc(aiReviewSectionLinksRpc);
   const mutateReply = useRpc(aiReviewReplyRpc);
   const markSent = useRpc(aiReviewMarkSentRpc);
   const deleteReview = useRpc(aiReviewDeleteRpc);
@@ -534,8 +670,11 @@ export function AiReviewPanel({
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest | null>(null);
   const scrollNonceRef = useRef(0);
-  const [diffMode, setDiffMode] = useState<DiffMode>("auto");
-  const [explanationPlacement, setExplanationPlacement] = useState<ExplanationPlacement>("beside");
+  const [diffModeOverride, setDiffModeOverride] = useState<DiffMode | null>(null);
+  const [explanationPlacementOverride, setExplanationPlacementOverride] =
+    useState<ExplanationPlacement | null>(null);
+  const diffMode = diffModeOverride ?? defaultDiffMode;
+  const explanationPlacement = explanationPlacementOverride ?? defaultExplanationPlacement;
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
   const [globalDockOpen, setGlobalDockOpen] = useState(false);
   const [updateBannerExpanded, setUpdateBannerExpanded] = useState<boolean | null>(null);
@@ -565,6 +704,10 @@ export function AiReviewPanel({
   const [newAgentReplyAnnotationIds, setNewAgentReplyAnnotationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [unreadCommentIds, setUnreadCommentIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [newAgentReplyCommentIds, setNewAgentReplyCommentIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [unreadGlobal, setUnreadGlobal] = useState(false);
   const [unreadDiffBySection, setUnreadDiffBySection] = useState<
     ReadonlyMap<string, ReadonlySet<string>>
@@ -591,6 +734,34 @@ export function AiReviewPanel({
 
     return reviews[0];
   }, [reviews, selectedReviewId]);
+
+  const prLinksQuery = useQuery({
+    queryKey: [
+      "ai-code-review",
+      "section-links",
+      workspaceDirectory,
+      activeReview?.id ?? null,
+      activeReview?.sections.map((s) => `${s.id}:${s.label}:${s.directory}:${s.prUrl ?? ""}`) ?? [],
+      activeReview?.summary ?? "",
+      refreshToken,
+    ],
+    enabled: activeReview !== undefined,
+    queryFn: () =>
+      activeReview === undefined
+        ? Promise.resolve({ links: [] })
+        : resolveSectionLinks({
+            workspaceDirectory,
+            sections: activeReview.sections,
+            summary: activeReview.summary,
+          }),
+    placeholderData: (previousData) => previousData,
+  });
+
+  const prLinks = prLinksQuery.data?.links ?? [];
+  const prLinkBySectionId = useMemo(
+    () => new Map(prLinks.map((link) => [link.sectionId, link] as const)),
+    [prLinks],
+  );
 
   const effectiveTab = useMemo(() => {
     if (activeReview === undefined) {
@@ -729,21 +900,49 @@ export function AiReviewPanel({
       );
     }
 
+    if (diff.updatedCommentIds.length > 0) {
+      setUnreadCommentIds((curr) => new Set([...curr, ...diff.updatedCommentIds]));
+    }
+
+    if (diff.newAgentReplyCommentIds.length > 0) {
+      setNewAgentReplyCommentIds((curr) => new Set([...curr, ...diff.newAgentReplyCommentIds]));
+    }
+
     if (diff.updatedGlobal) {
       setUnreadGlobal(true);
     }
 
-    const totalNew = diff.updatedAnnotationIds.length + (diff.updatedGlobal ? 1 : 0);
+    const replyCount =
+      diff.newAgentReplyAnnotationIds.length + diff.newAgentReplyCommentIds.length;
+    const totalNew =
+      diff.updatedAnnotationIds.length +
+      diff.updatedCommentIds.length +
+      (diff.updatedGlobal ? 1 : 0);
 
     if (totalNew > 0) {
       toast.show(
-        diff.newAgentReplyAnnotationIds.length > 0
-          ? `AI 刚刚回复了 ${String(diff.newAgentReplyAnnotationIds.length)} 条意见，可在顶部更新栏或左栏一键跳转查看。`
+        replyCount > 0
+          ? `AI 刚刚回复了 ${String(replyCount)} 条意见，可在顶部更新栏或左栏一键跳转查看。`
           : `AI 刚刚更新了 ${String(totalNew)} 处评审说明，可在顶部更新栏点击跳转。`,
         { variant: "success" },
       );
     }
   }, [activeReview, toast]);
+
+  // Auto-clear global update reminder once user views the Overview tab or expanded global summary.
+  useEffect(() => {
+    if (!unreadGlobal || (effectiveTab !== OVERVIEW_TAB && !globalSummaryOpen)) {
+      return () => {};
+    }
+
+    const timer = setTimeout(() => {
+      setUnreadGlobal(false);
+    }, 1200);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [unreadGlobal, effectiveTab, globalSummaryOpen]);
 
   const draftTextOf = useCallback(
     (annotationId: string): string => {
@@ -763,7 +962,25 @@ export function AiReviewPanel({
     [draftOverrides, activeReview],
   );
 
-  // Compute live pending items including unsaved keystrokes in annotation inputs.
+  const commentDraftTextOf = useCallback(
+    (commentId: string): string => {
+      const override = draftOverrides[`cmt:${commentId}`];
+
+      if (override !== undefined) {
+        return override;
+      }
+
+      const cmt = activeReview?.lineComments.find((item) => item.id === commentId);
+      const savedDraft = (cmt?.replies ?? []).find(
+        (rep) => rep.author === "user" && rep.status === "draft",
+      );
+
+      return savedDraft?.body ?? "";
+    },
+    [draftOverrides, activeReview],
+  );
+
+  // Compute live pending items including unsaved keystrokes in annotation & comment inputs.
   const effectiveDrafts = useMemo<DraftItem[]>(() => {
     if (activeReview === undefined) {
       return [];
@@ -772,13 +989,21 @@ export function AiReviewPanel({
     const base = draftItemsOf(activeReview);
     const sectionsById = new Map(activeReview.sections.map((s) => [s.id, s] as const));
     const annById = new Map(activeReview.annotations.map((a) => [a.id, a] as const));
+    const cmtById = new Map(activeReview.lineComments.map((c) => [c.id, c] as const));
     const result: DraftItem[] = [];
-    const handledAnns = new Set<string>();
+    const handledKeys = new Set<string>();
 
     for (const item of base) {
       if (item.kind === "annotation-reply" && item.annotationId !== undefined) {
-        handledAnns.add(item.annotationId);
+        handledKeys.add(item.annotationId);
         const liveText = draftTextOf(item.annotationId).trim();
+
+        if (liveText.length > 0) {
+          result.push({ ...item, body: liveText });
+        }
+      } else if (item.kind === "line-comment-reply" && item.commentId !== undefined) {
+        handledKeys.add(`cmt:${item.commentId}`);
+        const liveText = commentDraftTextOf(item.commentId).trim();
 
         if (liveText.length > 0) {
           result.push({ ...item, body: liveText });
@@ -788,8 +1013,8 @@ export function AiReviewPanel({
       }
     }
 
-    for (const [annotationId, raw] of Object.entries(draftOverrides)) {
-      if (handledAnns.has(annotationId)) {
+    for (const [draftKey, raw] of Object.entries(draftOverrides)) {
+      if (handledKeys.has(draftKey)) {
         continue;
       }
 
@@ -799,7 +1024,35 @@ export function AiReviewPanel({
         continue;
       }
 
-      const ann = annById.get(annotationId);
+      if (draftKey.startsWith("cmt:")) {
+        const commentId = draftKey.slice(4);
+        const cmt = cmtById.get(commentId);
+
+        if (cmt === undefined) {
+          continue;
+        }
+
+        const sec = sectionsById.get(cmt.sectionId);
+
+        result.push({
+          kind: "line-comment-reply",
+          id: `pending:cmt:${commentId}`,
+          sectionId: cmt.sectionId,
+          sectionLabel: sec?.label ?? cmt.sectionId,
+          sectionDirectory: sec?.directory ?? ".",
+          path: cmt.path,
+          side: cmt.side,
+          startLine: cmt.startLine,
+          endLine: cmt.endLine,
+          commentId: cmt.id,
+          commentExcerpt: cmt.body.split("\n")[0]?.slice(0, 120),
+          body: trimmed,
+          createdAt: Date.now(),
+        });
+        continue;
+      }
+
+      const ann = annById.get(draftKey);
 
       if (ann === undefined) {
         continue;
@@ -809,7 +1062,7 @@ export function AiReviewPanel({
 
       result.push({
         kind: "annotation-reply",
-        id: `pending:${annotationId}`,
+        id: `pending:${draftKey}`,
         sectionId: ann.sectionId,
         sectionLabel: sec?.label ?? ann.sectionId,
         sectionDirectory: sec?.directory ?? ".",
@@ -826,7 +1079,7 @@ export function AiReviewPanel({
     }
 
     return result;
-  }, [activeReview, draftOverrides, draftTextOf]);
+  }, [activeReview, draftOverrides, draftTextOf, commentDraftTextOf]);
 
   const drafts = effectiveDrafts;
 
@@ -869,24 +1122,32 @@ export function AiReviewPanel({
   );
 
   const persistSingleDraft = useCallback(
-    async (annotationId: string, body: string): Promise<AiReviewDocument | undefined> => {
-      setSavingDraftIds((curr) => new Set([...curr, annotationId]));
+    async (draftKey: string, body: string): Promise<AiReviewDocument | undefined> => {
+      setSavingDraftIds((curr) => new Set([...curr, draftKey]));
 
       try {
-        const res = await runReplyAction({
-          kind: "set-annotation-draft",
-          annotationId,
-          body,
-        });
+        const res = await runReplyAction(
+          draftKey.startsWith("cmt:")
+            ? {
+                kind: "set-line-comment-draft",
+                commentId: draftKey.slice(4),
+                body,
+              }
+            : {
+                kind: "set-annotation-draft",
+                annotationId: draftKey,
+                body,
+              },
+        );
 
         setDraftOverrides((curr) => {
-          if (curr[annotationId] !== body) {
+          if (curr[draftKey] !== body) {
             return curr;
           }
 
           const next = { ...curr };
 
-          delete next[annotationId];
+          delete next[draftKey];
 
           return next;
         });
@@ -896,7 +1157,7 @@ export function AiReviewPanel({
         setSavingDraftIds((curr) => {
           const next = new Set(curr);
 
-          next.delete(annotationId);
+          next.delete(draftKey);
 
           return next;
         });
@@ -907,6 +1168,10 @@ export function AiReviewPanel({
 
   const handleChangeDraftText = useCallback((annotationId: string, text: string) => {
     setDraftOverrides((curr) => ({ ...curr, [annotationId]: text }));
+  }, []);
+
+  const handleChangeCommentDraftText = useCallback((commentId: string, text: string) => {
+    setDraftOverrides((curr) => ({ ...curr, [`cmt:${commentId}`]: text }));
   }, []);
 
   const flushPendingDrafts = useCallback(
@@ -991,9 +1256,36 @@ export function AiReviewPanel({
     });
   }, []);
 
+  const clearCommentUnread = useCallback((commentId: string) => {
+    setUnreadCommentIds((curr) => {
+      if (!curr.has(commentId)) {
+        return curr;
+      }
+
+      const next = new Set(curr);
+
+      next.delete(commentId);
+
+      return next;
+    });
+    setNewAgentReplyCommentIds((curr) => {
+      if (!curr.has(commentId)) {
+        return curr;
+      }
+
+      const next = new Set(curr);
+
+      next.delete(commentId);
+
+      return next;
+    });
+  }, []);
+
   const clearAllUnread = useCallback(() => {
     setUnreadAnnotationIds(new Set());
     setNewAgentReplyAnnotationIds(new Set());
+    setUnreadCommentIds(new Set());
+    setNewAgentReplyCommentIds(new Set());
     setUnreadGlobal(false);
     setUnreadDiffBySection(new Map());
     setUpdateBannerExpanded(null);
@@ -1096,7 +1388,9 @@ export function AiReviewPanel({
         }
 
         const replyIds = items
-          .filter((item) => item.kind === "annotation-reply")
+          .filter(
+            (item) => item.kind === "annotation-reply" || item.kind === "line-comment-reply",
+          )
           .map((item) => item.id);
         const commentIds = items
           .filter((item) => item.kind === "line-comment")
@@ -1112,8 +1406,21 @@ export function AiReviewPanel({
 
         applyStoreUpdate(marked.review);
 
+        for (const item of items) {
+          if (item.annotationId !== undefined) {
+            clearAnnotationUnread(item.annotationId);
+          }
+
+          if (item.commentId !== undefined) {
+            clearCommentUnread(item.commentId);
+          } else if (item.kind === "line-comment") {
+            clearCommentUnread(item.id);
+          }
+        }
+
         if (hasGeneral) {
           setGlobalNote("");
+          setUnreadGlobal(false);
         }
 
         const targetLabel =
@@ -1126,12 +1433,22 @@ export function AiReviewPanel({
             .map((item) => item.annotationId)
             .filter((id): id is string => id !== undefined && id.length > 0),
         );
+        const coveredComments = new Set(
+          items
+            .map((item) => item.commentId ?? (item.kind === "line-comment" ? item.id : undefined))
+            .filter((id): id is string => id !== undefined && id.length > 0),
+        );
         const unansweredPrior = unansweredSentFeedbackOf(
           review,
           coveredAnns,
           hasGeneral ? new Set([trimmedGeneral]) : new Set(),
+          12,
+          coveredComments,
         );
-        const priorCount = unansweredPrior.annotations.length + unansweredPrior.globalBodies.length;
+        const priorCount =
+          unansweredPrior.annotations.length +
+          unansweredPrior.comments.length +
+          unansweredPrior.globalBodies.length;
 
         const toastMessage = isBusy
           ? delivery === "queue"
@@ -1164,6 +1481,8 @@ export function AiReviewPanel({
       markSent,
       workspaceId,
       applyStoreUpdate,
+      clearAnnotationUnread,
+      clearCommentUnread,
       toast,
     ],
   );
@@ -1205,6 +1524,26 @@ export function AiReviewPanel({
       if (ok) {
         setActiveReplyAnnotationId((curr) => (curr === annotationId ? null : curr));
       }
+    },
+    [activeReview, flushPendingDrafts, sendItemsToAgent],
+  );
+
+  const sendSingleCommentFollowUpImmediate = useCallback(
+    async (commentId: string) => {
+      if (activeReview === undefined) {
+        return;
+      }
+
+      const latest = (await flushPendingDrafts(`cmt:${commentId}`)) ?? activeReview;
+      const target = draftItemsOf(latest).filter(
+        (item) => item.kind === "line-comment-reply" && item.commentId === commentId,
+      );
+
+      if (target.length === 0) {
+        return;
+      }
+
+      await sendItemsToAgent(latest, target);
     },
     [activeReview, flushPendingDrafts, sendItemsToAgent],
   );
@@ -1253,7 +1592,10 @@ export function AiReviewPanel({
         label: `${stepPrefix}${fileShort}`,
         badge: isReply ? "新回复" : "意见更新",
         onPress: () => {
-          clearAnnotationUnread(ann.id);
+          if (!hasVisibleDwellSupport()) {
+            clearAnnotationUnread(ann.id);
+          }
+
           setActiveTab(ann.sectionId);
           setSelectedFile(ann.path);
           setActiveAnnotationId(ann.id);
@@ -1261,6 +1603,38 @@ export function AiReviewPanel({
           setScrollRequest({
             key: `ann:${ann.id}`,
             path: ann.path,
+            nonce: scrollNonceRef.current,
+          });
+        },
+      });
+    }
+
+    for (const cmtId of unreadCommentIds) {
+      const cmt = activeReview.lineComments.find((item) => item.id === cmtId);
+
+      if (cmt === undefined) {
+        continue;
+      }
+
+      const fileShort = cmt.path.split("/").at(-1) ?? cmt.path;
+      const isReply = newAgentReplyCommentIds.has(cmt.id);
+
+      chips.push({
+        key: `cmt:${cmt.id}`,
+        kind: "reply",
+        label: `${fileShort} L${String(cmt.startLine)}`,
+        badge: isReply ? "新回复" : "已更新",
+        onPress: () => {
+          if (!hasVisibleDwellSupport()) {
+            clearCommentUnread(cmt.id);
+          }
+
+          setActiveTab(cmt.sectionId);
+          setSelectedFile(cmt.path);
+          scrollNonceRef.current += 1;
+          setScrollRequest({
+            key: `cmt:${cmt.id}`,
+            path: cmt.path,
             nonce: scrollNonceRef.current,
           });
         },
@@ -1276,7 +1650,10 @@ export function AiReviewPanel({
           kind: "diff",
           label: fileShort,
           onPress: () => {
-            clearFileDiffUnread(sectionId, path);
+            if (!hasVisibleDwellSupport()) {
+              clearFileDiffUnread(sectionId, path);
+            }
+
             setActiveTab(sectionId);
             setSelectedFile(path);
           },
@@ -1290,8 +1667,11 @@ export function AiReviewPanel({
     unreadGlobal,
     unreadAnnotationIds,
     newAgentReplyAnnotationIds,
+    unreadCommentIds,
+    newAgentReplyCommentIds,
     unreadDiffBySection,
     clearAnnotationUnread,
+    clearCommentUnread,
     clearFileDiffUnread,
   ]);
 
@@ -1305,13 +1685,52 @@ export function AiReviewPanel({
         topBar: {
           flexDirection: "row",
           alignItems: "center",
-          flexWrap: "wrap",
           gap: 8,
           paddingHorizontal: 12,
-          paddingVertical: 8,
+          paddingVertical: 7,
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface1,
+        },
+        topBarLeft: {
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+        },
+        topBarActions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexShrink: 0,
+        },
+        prBar: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 6,
+          paddingHorizontal: 12,
+          paddingVertical: 5,
+          borderBottomWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        prLinkChip: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 8,
+          paddingVertical: 2,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.45) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface1,
+        },
+        prLinkChipText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
         },
         modeSwitch: {
           flexDirection: "row",
@@ -1343,6 +1762,9 @@ export function AiReviewPanel({
           flexShrink: 1,
         },
         sourceChip: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
           paddingHorizontal: 7,
           paddingVertical: 2,
           borderRadius: 4,
@@ -1350,9 +1772,25 @@ export function AiReviewPanel({
           borderWidth: 1,
           borderColor: theme.colors.border,
         },
+        sourceChipLink: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 8,
+          paddingVertical: 2,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.35) ?? theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
         sourceText: {
           fontSize: fonts.small,
           color: theme.colors.foregroundMuted,
+        },
+        sourceLinkText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.foreground,
         },
         spacer: { flex: 1 },
         toolBtn: {
@@ -1436,6 +1874,7 @@ export function AiReviewPanel({
           fontSize: fonts.small,
           fontWeight: "600",
           color: theme.colors.foreground,
+          maxWidth: 180,
         },
         sectionTabMeta: {
           fontSize: fonts.small,
@@ -1449,6 +1888,18 @@ export function AiReviewPanel({
             tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
         },
         draftBadgeText: {
+          fontSize: fonts.small,
+          fontWeight: "700",
+          color: theme.colors.statusWarning,
+        },
+        awaitingBadge: {
+          paddingHorizontal: 5,
+          paddingVertical: 1,
+          borderRadius: 8,
+          backgroundColor:
+            tintOf(processColor(theme.colors.statusWarning), 0.2) ?? theme.colors.surface0,
+        },
+        awaitingBadgeText: {
           fontSize: fonts.small,
           fontWeight: "700",
           color: theme.colors.statusWarning,
@@ -1663,7 +2114,10 @@ export function AiReviewPanel({
   );
 
   const cycleDiffMode = () => {
-    setDiffMode((curr) => (curr === "auto" ? "split" : curr === "split" ? "inline" : "auto"));
+    const next: DiffMode =
+      diffMode === "inline" ? "split" : diffMode === "split" ? "auto" : "inline";
+
+    setDiffModeOverride(next);
   };
 
   useKeys(globalInputId, (event) => {
@@ -1680,6 +2134,43 @@ export function AiReviewPanel({
 
   const diffModeLabel =
     diffMode === "auto" ? "Diff: 自动" : diffMode === "split" ? "Diff: 并排" : "Diff: 内联";
+
+  const renderSourceAgentChip = (review: AiReviewDocument): ReactElement | null => {
+    const label = review.sourceAgentTitle ?? (review.sourceAgentId !== null ? "原工作对话" : null);
+
+    if (label === null) {
+      return null;
+    }
+
+    const agentId = review.sourceAgentId;
+
+    if (agentId !== null && onOpenAgent !== undefined) {
+      return (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`跳转到原对话：${label}`}
+          style={styles.sourceChipLink}
+          onPress={() => {
+            onOpenAgent(agentId);
+          }}
+        >
+          <Icon name="MessageSquare" size={11} color={theme.colors.accent} />
+          <Text style={styles.sourceLinkText} numberOfLines={1}>
+            原对话: {label}
+          </Text>
+          <Icon name="ArrowUpRight" size={11} color={theme.colors.accent} />
+        </Pressable>
+      );
+    }
+
+    return (
+      <View style={styles.sourceChip}>
+        <Text style={styles.sourceText} numberOfLines={1}>
+          原对话: {label}
+        </Text>
+      </View>
+    );
+  };
 
   return (
     <View
@@ -1699,31 +2190,18 @@ export function AiReviewPanel({
       />
 
       <View style={styles.topBar}>
-        {activeReview !== undefined ? (
-          <>
-            <Icon name="GitCompareArrows" size={15} color={theme.colors.accent} />
-            <Text style={styles.reviewTitle} numberOfLines={1}>
-              {activeReview.title}
-            </Text>
-            {activeReview.sourceAgentTitle !== null ? (
-              <View style={styles.sourceChip}>
-                <Text style={styles.sourceText} numberOfLines={1}>
-                  原对话: {activeReview.sourceAgentTitle}
-                </Text>
-              </View>
-            ) : null}
-          </>
-        ) : (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="GitCompareArrows" size={15} color={theme.colors.accent} />
-            <Text style={styles.reviewTitle}>Code Review</Text>
-          </View>
-        )}
-
-        <View style={styles.spacer} />
+        <View style={styles.topBarLeft}>
+          <Icon name="GitCompareArrows" size={15} color={theme.colors.accent} />
+          <Text style={styles.reviewTitle} numberOfLines={1}>
+            {activeReview !== undefined ? activeReview.title : "Code Review"}
+          </Text>
+          {activeReview !== undefined && prLinks.length === 0
+            ? renderSourceAgentChip(activeReview)
+            : null}
+        </View>
 
         {activeReview !== undefined ? (
-          <>
+          <View style={styles.topBarActions}>
             <Pressable accessibilityRole="button" style={styles.toolBtn} onPress={cycleDiffMode}>
               <Text style={styles.toolBtnText}>{diffModeLabel}</Text>
             </Pressable>
@@ -1732,7 +2210,9 @@ export function AiReviewPanel({
               accessibilityRole="button"
               style={styles.toolBtn}
               onPress={() => {
-                setExplanationPlacement((curr) => (curr === "beside" ? "inline" : "beside"));
+                setExplanationPlacementOverride(
+                  explanationPlacement === "beside" ? "inline" : "beside",
+                );
               }}
             >
               <Icon name="PanelRight" size={13} color={theme.colors.foregroundMuted} />
@@ -1789,9 +2269,30 @@ export function AiReviewPanel({
             >
               <Icon name="Trash2" size={13} color={theme.colors.foregroundMuted} />
             </Pressable>
-          </>
+          </View>
         ) : null}
       </View>
+
+      {activeReview !== undefined && prLinks.length > 0 ? (
+        <View style={styles.prBar}>
+          {renderSourceAgentChip(activeReview)}
+          <Text style={styles.sourceText}>PR:</Text>
+          {prLinks.map((link) => (
+            <Pressable
+              key={`${link.sectionId}:${link.url}`}
+              accessibilityRole="button"
+              style={styles.prLinkChip}
+              onPress={() => {
+                openPrInBrowser(link.url);
+              }}
+            >
+              <Icon name="GitPullRequest" size={12} color={theme.colors.accent} />
+              <Text style={styles.prLinkChipText}>{link.label}</Text>
+              <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
 
       {reviews.length > 1 ? (
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
@@ -1856,36 +2357,76 @@ export function AiReviewPanel({
         <>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
             <View style={styles.sectionTabs}>
-              <Pressable
-                accessibilityRole="button"
-                style={[
-                  styles.sectionTab,
-                  effectiveTab === OVERVIEW_TAB && styles.sectionTabActive,
-                ]}
-                onPress={() => {
-                  setActiveTab(OVERVIEW_TAB);
-                  setSelectedFile(null);
-                }}
-              >
-                <Text
-                  style={[
-                    styles.sectionTabText,
-                    effectiveTab === OVERVIEW_TAB && { color: theme.colors.accent },
-                  ]}
-                >
-                  总览 ({String(activeReview.annotations.length)})
-                </Text>
-              </Pressable>
+              {(() => {
+                const overall = reviewResolutionCounts(
+                  activeReview,
+                  unreadAnnotationIds,
+                  unreadCommentIds,
+                );
+                const allDone =
+                  overall.totalItems > 0 && overall.resolvedItems === overall.totalItems;
+
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    style={[
+                      styles.sectionTab,
+                      effectiveTab === OVERVIEW_TAB && styles.sectionTabActive,
+                    ]}
+                    onPress={() => {
+                      setActiveTab(OVERVIEW_TAB);
+                      setSelectedFile(null);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.sectionTabText,
+                        effectiveTab === OVERVIEW_TAB && { color: theme.colors.accent },
+                      ]}
+                    >
+                      总览
+                    </Text>
+                    <Text
+                      style={[
+                        styles.sectionTabMeta,
+                        allDone && { color: theme.colors.statusSuccess, fontWeight: "600" },
+                      ]}
+                    >
+                      ({String(overall.resolvedItems)}/{String(overall.totalItems)})
+                    </Text>
+                  </Pressable>
+                );
+              })()}
 
               {activeReview.sections.map((section) => {
-                const counts = sectionSummaryCounts(activeReview, section);
+                const counts = sectionSummaryCounts(
+                  activeReview,
+                  section,
+                  unreadAnnotationIds,
+                  unreadCommentIds,
+                );
+                const sectionAllDone =
+                  counts.totalItems > 0 && counts.resolvedItems === counts.totalItems;
                 const liveDraftCount = drafts.filter((item) => item.sectionId === section.id).length;
                 const unreadAnnsInSection = activeReview.annotations.filter(
                   (ann) => ann.sectionId === section.id && unreadAnnotationIds.has(ann.id),
                 ).length;
+                const unreadCmtsInSection = activeReview.lineComments.filter(
+                  (cmt) => cmt.sectionId === section.id && unreadCommentIds.has(cmt.id),
+                ).length;
+                const awaitingInSection =
+                  activeReview.annotations.filter(
+                    (ann) => ann.sectionId === section.id && isAnnotationAwaitingReply(ann),
+                  ).length +
+                  activeReview.lineComments.filter(
+                    (cmt) => cmt.sectionId === section.id && isLineCommentAwaitingReply(cmt),
+                  ).length;
                 const unreadDiffsInSection = unreadDiffBySection.get(section.id)?.size ?? 0;
-                const sectionUnreadCount = unreadAnnsInSection + unreadDiffsInSection;
+                const sectionUnreadCount =
+                  unreadAnnsInSection + unreadCmtsInSection + unreadDiffsInSection;
                 const selected = effectiveTab === section.id;
+                const prLink = prLinkBySectionId.get(section.id);
+                const tabLabel = prLink?.label ?? shortSectionTabLabel(section);
 
                 return (
                   <Pressable
@@ -1898,7 +2439,7 @@ export function AiReviewPanel({
                     }}
                   >
                     <Icon
-                      name="Folder"
+                      name={prLink !== undefined ? "GitPullRequest" : "Folder"}
                       size={13}
                       color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
                     />
@@ -1907,11 +2448,17 @@ export function AiReviewPanel({
                         styles.sectionTabText,
                         selected && { color: theme.colors.accent },
                       ]}
+                      numberOfLines={1}
                     >
-                      {section.label}
+                      {tabLabel}
                     </Text>
-                    <Text style={styles.sectionTabMeta}>
-                      ({String(counts.annotations)} 解释)
+                    <Text
+                      style={[
+                        styles.sectionTabMeta,
+                        sectionAllDone && { color: theme.colors.statusSuccess, fontWeight: "600" },
+                      ]}
+                    >
+                      ({String(counts.resolvedItems)}/{String(counts.totalItems)})
                     </Text>
                     {sectionUnreadCount > 0 ? (
                       <View style={styles.updateBadge}>
@@ -1920,9 +2467,18 @@ export function AiReviewPanel({
                         </Text>
                       </View>
                     ) : null}
+                    {awaitingInSection > 0 ? (
+                      <View style={styles.awaitingBadge}>
+                        <Text style={styles.awaitingBadgeText}>
+                          {String(awaitingInSection)} 待回复
+                        </Text>
+                      </View>
+                    ) : null}
                     {liveDraftCount > 0 ? (
                       <View style={styles.draftBadge}>
-                        <Text style={styles.draftBadgeText}>{String(liveDraftCount)}</Text>
+                        <Text style={styles.draftBadgeText}>
+                          {String(liveDraftCount)} 待发
+                        </Text>
                       </View>
                     ) : null}
                   </Pressable>
@@ -2039,10 +2595,12 @@ export function AiReviewPanel({
           {effectiveTab === OVERVIEW_TAB || activeSection === undefined ? (
             <OverviewTab
               review={activeReview}
+              prLinkBySectionId={prLinkBySectionId}
               onOpenSection={(sectionId) => {
                 setActiveTab(sectionId);
                 setSelectedFile(null);
               }}
+              onOpenPrUrl={openPrInBrowser}
               onJumpToAnnotation={(sectionId, path, annotationId) => {
                 setActiveTab(sectionId);
                 setSelectedFile(path);
@@ -2062,6 +2620,7 @@ export function AiReviewPanel({
                 review={activeReview}
                 expanded={globalSummaryOpen}
                 hasUnreadUpdate={unreadGlobal}
+                awaitingReply={isGlobalAwaitingReply(activeReview)}
                 onToggle={() => {
                   setUnreadGlobal(false);
                   setGlobalSummaryOpen((now) => !now);
@@ -2089,13 +2648,17 @@ export function AiReviewPanel({
                 onSelectAnnotation={setActiveAnnotationId}
                 scrollRequest={scrollRequest}
                 draftTextOf={draftTextOf}
+                commentDraftTextOf={commentDraftTextOf}
                 savingDraftIds={savingDraftIds}
                 unreadAnnotationIds={unreadAnnotationIds}
                 newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
+                unreadCommentIds={unreadCommentIds}
+                newAgentReplyCommentIds={newAgentReplyCommentIds}
                 unreadDiffPaths={unreadDiffBySection.get(activeSection.id) ?? new Set()}
                 onFilesDiffUpdated={handleFilesDiffUpdated}
                 onClearFileDiffUnread={clearFileDiffUnread}
                 onClearAnnotationUnread={clearAnnotationUnread}
+                onClearCommentUnread={clearCommentUnread}
                 refreshToken={refreshToken}
                 sending={sending}
                 onToggleResolved={(annotationId, resolved) => {
@@ -2137,6 +2700,22 @@ export function AiReviewPanel({
                   );
 
                   await sendItemsToAgent(activeReview, target);
+                }}
+                onToggleLineCommentResolved={(commentId, resolved) => {
+                  void runReplyAction({
+                    kind: "toggle-line-comment-resolved",
+                    commentId,
+                    resolved,
+                  });
+                }}
+                onChangeCommentDraftText={handleChangeCommentDraftText}
+                onSendLineCommentFollowUp={sendSingleCommentFollowUpImmediate}
+                onDeleteLineCommentReply={async (commentId, replyId) => {
+                  await runReplyAction({
+                    kind: "delete-line-comment-reply",
+                    commentId,
+                    replyId,
+                  });
                 }}
                 theme={theme}
               />

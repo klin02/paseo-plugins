@@ -5,6 +5,7 @@ import {
   discoverWorkspaceGitRepos,
   listAiReviewSectionCommits,
   readAiReviewSectionDiff,
+  resolveAiReviewSectionLinks,
 } from "./server/ai-review-diff";
 import {
   handleAiReviewDelete,
@@ -55,6 +56,7 @@ import {
   aiReviewReplyRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
+  aiReviewSectionLinksRpc,
   aiReviewWatchRpc,
 } from "./shared/ai-review";
 import { branchReviewRpc } from "./shared/branch-review";
@@ -155,6 +157,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(aiReviewWatchRpc, watchAiReviews);
   server.handle(aiReviewSectionDiffRpc, readAiReviewSectionDiff);
   server.handle(aiReviewSectionCommitsRpc, listAiReviewSectionCommits);
+  server.handle(aiReviewSectionLinksRpc, resolveAiReviewSectionLinks);
   server.handle(aiReviewGitReposRpc, discoverWorkspaceGitRepos);
   server.handle(aiReviewReplyRpc, handleAiReviewReply);
   server.handle(aiReviewMarkSentRpc, handleAiReviewMarkSent);

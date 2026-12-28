@@ -10,6 +10,7 @@ import {
   listAiReviewSectionCommits,
   parseRawUnifiedPatch,
   readAiReviewSectionDiff,
+  resolveAiReviewSectionLinks,
 } from "./ai-review-diff";
 import {
   clearAiReview,
@@ -259,10 +260,48 @@ describe("discoverWorkspaceGitRepos", () => {
     expect(listed.error).toBeUndefined();
     expect(listed.baseRef).toBe(baseBranch);
     expect(listed.headRef).toBe("feat/layers");
+    expect(listed.baseStats).toEqual({ files: 2, added: 2, removed: 1 });
+    expect(listed.totalCommits).toBe(2);
     expect(listed.commits.map((c) => c.subject)).toEqual([
       "layer change",
       "second layer commit",
     ]);
+
+    // Without explicit git.branch/baseBranch, resolves actual local dev branch name (not literal
+    // "HEAD") and ignores `@{u}` when it points to the pushed copy of the same PR branch.
+    const autoBranchSection = {
+      id: "xs-auto",
+      label: "XiangShan#7260",
+      directory: "worktrees/active-layer",
+      source: { kind: "working" as const },
+    };
+    const autoListed = await listAiReviewSectionCommits({
+      workspaceDirectory: parent,
+      section: autoBranchSection,
+    });
+
+    expect(autoListed.error).toBeUndefined();
+    expect(autoListed.headRef).toBe("feat/layers");
+    expect(autoListed.baseRef).toBe(baseBranch);
+    expect(autoListed.baseStats).toEqual({ files: 2, added: 2, removed: 1 });
+    expect(autoListed.totalCommits).toBe(2);
+    expect(autoListed.commits).toHaveLength(2);
+
+    // Even when section.source.kind === "commit", still counts all commits on the branch vs base.
+    const commitSourceListed = await listAiReviewSectionCommits({
+      workspaceDirectory: parent,
+      section: {
+        id: "xs-commit-src",
+        label: "XiangShan#7260",
+        directory: "worktrees/active-layer",
+        source: { kind: "commit" as const, commit: "HEAD" },
+      },
+    });
+
+    expect(commitSourceListed.error).toBeUndefined();
+    expect(commitSourceListed.baseRef).toBe(baseBranch);
+    expect(commitSourceListed.totalCommits).toBe(2);
+    expect(commitSourceListed.commits).toHaveLength(2);
 
     // Reading a single commit diff reads only that commit's tracked changes (never untracked-noise.log).
     const secondCommitHash = listed.commits[1]?.hash;
@@ -274,6 +313,37 @@ describe("discoverWorkspaceGitRepos", () => {
 
     expect(singleCommitDiff.error).toBeUndefined();
     expect(singleCommitDiff.files.map((f) => f.path)).toEqual(["second.scala"]);
+
+    // 4. Local git remote + #number resolves clickable PR links offline (zero network)
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/OpenXiangShan/XiangShan.git"], {
+      cwd: repoA,
+    });
+    const prLinks = await resolveAiReviewSectionLinks({
+      workspaceDirectory: parent,
+      sections: [
+        section,
+        {
+          id: "explicit",
+          label: "Utility#170 — VerificationLayers API",
+          directory: "missing-dir",
+          source: { kind: "working" },
+          prUrl: "https://github.com/OpenXiangShan/Utility/pull/170",
+        },
+      ],
+    });
+
+    expect(prLinks.links).toEqual([
+      {
+        sectionId: "xs",
+        label: "XiangShan#7260",
+        url: "https://github.com/OpenXiangShan/XiangShan/pull/7260",
+      },
+      {
+        sectionId: "explicit",
+        label: "Utility#170",
+        url: "https://github.com/OpenXiangShan/Utility/pull/170",
+      },
+    ]);
   });
 });
 
@@ -378,6 +448,70 @@ describe("ai-review-store lifecycle", () => {
     expect(updated.annotations[0]?.replies[1]?.author).toBe("agent");
     expect(updated.generalReplies).toHaveLength(2);
     expect(updated.generalReplies[1]?.author).toBe("agent");
+
+    // A new AI reply on an already-resolved annotation cancels resolved so gray/checkmark clears.
+    const reopenedByAi = await updateAiReview({
+      workspaceId: testWorkspace,
+      sourceAgentId: "agent-main-1",
+      sourceAgentTitle: "Main Coding Session",
+      reviewId: published.id,
+      aiReplies: [
+        {
+          annotationId: "ann-1",
+          body: "补充说明：还同步更新了边界测试。",
+          resolve: true,
+        },
+      ],
+    });
+
+    expect(reopenedByAi.annotations[0]?.resolved).toBe(false);
+    expect(reopenedByAi.annotations[0]?.replies).toHaveLength(3);
+
+    // Standalone line comment can be replied to & resolved by AI via commentReplies.
+    const addedComment = await handleAiReviewReply({
+      workspaceId: testWorkspace,
+      reviewId: published.id,
+      action: {
+        kind: "add-line-comment",
+        sectionId: "a",
+        path: "core.ts",
+        side: "new",
+        startLine: 2,
+        endLine: 2,
+        body: "这里注释精简一下",
+      },
+    });
+    const cmtId = addedComment.createdId ?? "";
+
+    await handleAiReviewMarkSent({
+      workspaceId: testWorkspace,
+      reviewId: published.id,
+      replyIds: [],
+      commentIds: [cmtId],
+    });
+
+    const solvedComment = await updateAiReview({
+      workspaceId: testWorkspace,
+      sourceAgentId: "agent-main-1",
+      sourceAgentTitle: "Main Coding Session",
+      reviewId: published.id,
+      commentReplies: [{ commentId: cmtId, body: "已精简注释。", resolve: true }],
+    });
+
+    expect(solvedComment.lineComments[0]?.resolved).toBe(true);
+    expect(solvedComment.lineComments[0]?.replies?.[0]?.author).toBe("agent");
+
+    // A follow-up AI reply on the now-resolved line comment also cancels resolved.
+    const reopenedComment = await updateAiReview({
+      workspaceId: testWorkspace,
+      sourceAgentId: "agent-main-1",
+      sourceAgentTitle: "Main Coding Session",
+      reviewId: published.id,
+      commentReplies: [{ commentId: cmtId, body: "顺便也调整了另一行注释。" }],
+    });
+
+    expect(reopenedComment.lineComments[0]?.resolved).toBe(false);
+    expect(reopenedComment.lineComments[0]?.replies).toHaveLength(2);
   });
 });
 

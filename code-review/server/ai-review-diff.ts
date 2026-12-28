@@ -7,18 +7,22 @@ import type {
   GitRepoTargetInput,
   ReviewSection,
   SectionCommit,
+  SectionDiffStats,
   SectionFileDiff,
   SectionGitTarget,
+  SectionPrLink,
   WorkspaceGitRepo,
   aiReviewGitReposRpc,
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
+  aiReviewSectionLinksRpc,
 } from "../shared/ai-review";
 import { diffOf } from "./diff";
 import { ignoringWhitespace, type Changes } from "./file-changes";
 import { git } from "./git";
 import { highlightedTogether, type UnhighlightedDiff } from "./highlight";
 import { isRename } from "./patch";
+import { remotesConfigured } from "./remotes";
 import { emptyTree } from "./repository";
 import { versionOf } from "./version";
 
@@ -384,18 +388,17 @@ async function listGitFilesForSection(
     case "range": {
       const to = source.to ?? "HEAD";
       const isWorktree = to === "WORKTREE";
-      const baseArgs = isWorktree ? [source.from] : [source.from, to];
-      const [trackedRaw, untracked] = await Promise.all([
-        git(directory, "diff", ["--name-status", "-z", ...baseArgs]),
-        isWorktree ? listUntrackedPaths(directory) : Promise.resolve([]),
-      ]);
+      const mergeBaseOut = await git(directory, "merge-base", [
+        source.from,
+        isWorktree ? "HEAD" : to,
+      ]).catch(() => Buffer.alloc(0));
+      const mergeBase = mergeBaseOut.toString("utf8").split("\n")[0]?.trim() ?? "";
+      const effectiveFrom = mergeBase.length > 0 ? mergeBase : source.from;
+      const baseArgs = isWorktree ? [effectiveFrom] : [effectiveFrom, to];
+      const trackedRaw = await git(directory, "diff", ["--name-status", "-z", ...baseArgs]);
       const tracked = parseNameStatusZ(trackedRaw);
-      const trackedSet = new Set(tracked.map((item) => item.path));
-      const extra: ListedPath[] = untracked
-        .filter((item) => !trackedSet.has(item))
-        .map((path) => ({ path, untracked: true }));
 
-      return { baseArgs, entries: [...tracked, ...extra] };
+      return { baseArgs, entries: tracked };
     }
   }
 }
@@ -755,6 +758,57 @@ function parseLogCommitsZ(buf: Buffer): SectionCommit[] {
   return commits;
 }
 
+async function resolveSymbolicName(repoDir: string, ref: string): Promise<string | undefined> {
+  const out = (
+    await git(repoDir, "rev-parse", ["--abbrev-ref", ref]).catch(() => Buffer.alloc(0))
+  )
+    .toString("utf8")
+    .split("\n")[0]
+    ?.trim();
+
+  return out !== undefined && out.length > 0 ? out : undefined;
+}
+
+function remoteBranchShortName(remoteRef: string): string {
+  const slash = remoteRef.indexOf("/");
+
+  return slash === -1 ? remoteRef : remoteRef.slice(slash + 1);
+}
+
+function parseDiffNumstat(buf: Buffer): SectionDiffStats {
+  let files = 0;
+  let added = 0;
+  let removed = 0;
+
+  for (const raw of buf.toString("utf8").split("\n")) {
+    const line = raw.trim();
+
+    if (line.length === 0) {
+      continue;
+    }
+
+    const parts = line.split("\t");
+
+    if (parts.length < 3) {
+      continue;
+    }
+
+    files += 1;
+    const addNum = Number.parseInt(parts[0] ?? "", 10);
+    const remNum = Number.parseInt(parts[1] ?? "", 10);
+
+    if (Number.isFinite(addNum)) {
+      added += addNum;
+    }
+
+    if (Number.isFinite(remNum)) {
+      removed += remNum;
+    }
+  }
+
+  return { files, added, removed };
+}
+
 export async function listAiReviewSectionCommits({
   workspaceDirectory,
   section,
@@ -801,12 +855,7 @@ export async function listAiReviewSectionCommits({
     }
 
     const repoDir = resolve(topOut);
-    const branchRaw = (
-      await git(repoDir, "rev-parse", ["--abbrev-ref", "HEAD"]).catch(() => Buffer.from("HEAD"))
-    )
-      .toString("utf8")
-      .split("\n")[0]
-      ?.trim();
+    const branchRaw = await resolveSymbolicName(repoDir, "HEAD");
     const branch = branchRaw && branchRaw.length > 0 ? branchRaw : "HEAD";
 
     const requestedHead =
@@ -818,52 +867,106 @@ export async function listAiReviewSectionCommits({
         : section.source.kind === "commit"
           ? section.source.commit
           : undefined);
-    const headRef = requestedHead && requestedHead.length > 0 ? requestedHead : "HEAD";
+    const gitHeadRef = requestedHead && requestedHead.length > 0 ? requestedHead : "HEAD";
 
-    if (!(await verifyCommitRef(repoDir, headRef))) {
+    if (!(await verifyCommitRef(repoDir, gitHeadRef))) {
       return {
         resolvedDirectory: repoDir,
         branch,
-        headRef,
+        headRef: gitHeadRef,
         commits: [],
-        error: `找不到目标分支或提交引用: ${headRef}`,
+        error: `找不到目标分支或提交引用: ${gitHeadRef}`,
       };
+    }
+
+    // Display the actual local development branch name instead of literal "HEAD".
+    let displayHeadRef = gitHeadRef;
+
+    if (gitHeadRef === "HEAD") {
+      if (branch !== "HEAD") {
+        displayHeadRef = branch;
+      } else {
+        const shortSha = (
+          await git(repoDir, "rev-parse", ["--short", "HEAD"]).catch(() => Buffer.alloc(0))
+        )
+          .toString("utf8")
+          .split("\n")[0]
+          ?.trim();
+
+        displayHeadRef = shortSha ? `HEAD@${shortSha}` : "HEAD";
+      }
     }
 
     const requestedBase =
       mergedGit.baseBranch?.trim() ||
-      (section.source.kind === "range"
-        ? section.source.from
-        : section.source.kind === "commit"
-          ? `${section.source.commit}^`
-          : undefined);
+      (section.source.kind === "range" ? section.source.from : undefined);
 
     let resolvedBase: string | undefined;
 
     if (requestedBase !== undefined && requestedBase.length > 0) {
       if (await verifyCommitRef(repoDir, requestedBase)) {
-        resolvedBase = requestedBase;
-      } else if (section.source.kind !== "commit") {
+        const prettyBase =
+          requestedBase === "@{u}" || requestedBase.endsWith("/HEAD")
+            ? ((await resolveSymbolicName(repoDir, requestedBase)) ?? requestedBase)
+            : requestedBase;
+
+        resolvedBase = prettyBase;
+      } else {
         return {
           resolvedDirectory: repoDir,
           branch,
-          headRef,
+          headRef: displayHeadRef,
           baseRef: requestedBase,
           commits: [],
           error: `找不到基准分支或提交引用: ${requestedBase}`,
         };
       }
     } else {
-      const candidates = ["@{u}", "origin/HEAD", "origin/master", "origin/main", "master", "main"];
+      // Only treat `<head>@{u}` as the base branch when its remote branch name differs from the
+      // local dev branch (e.g. `feat/foo` tracking `origin/kunminghu-v2`). If `feat/foo` was
+      // pushed with `-u` (`origin/feat/foo`), `@{u}` is the same PR branch, NOT the base branch.
+      const upstreamQuery = gitHeadRef === "HEAD" ? "@{u}" : `${gitHeadRef}@{u}`;
+      const upstreamName = await resolveSymbolicName(repoDir, upstreamQuery);
+      const localDevName = displayHeadRef;
 
-      for (const candidate of candidates) {
-        if (candidate === branch || candidate === headRef) {
-          continue;
-        }
+      if (
+        upstreamName !== undefined &&
+        upstreamName !== upstreamQuery &&
+        remoteBranchShortName(upstreamName) !== localDevName &&
+        (await verifyCommitRef(repoDir, upstreamName))
+      ) {
+        resolvedBase = upstreamName;
+      } else {
+        const candidates = [
+          "upstream/HEAD",
+          "origin/HEAD",
+          "upstream/master",
+          "origin/master",
+          "upstream/main",
+          "origin/main",
+          "master",
+          "main",
+        ];
 
-        if (await verifyCommitRef(repoDir, candidate)) {
-          resolvedBase = candidate;
-          break;
+        for (const candidate of candidates) {
+          const pretty = candidate.endsWith("/HEAD")
+            ? await resolveSymbolicName(repoDir, candidate)
+            : candidate;
+
+          if (
+            pretty === undefined ||
+            pretty.endsWith("/HEAD") ||
+            pretty === branch ||
+            pretty === displayHeadRef ||
+            pretty === gitHeadRef
+          ) {
+            continue;
+          }
+
+          if (await verifyCommitRef(repoDir, pretty)) {
+            resolvedBase = pretty;
+            break;
+          }
         }
       }
     }
@@ -871,19 +974,62 @@ export async function listAiReviewSectionCommits({
     const logFormat = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at";
     const logArgs =
       resolvedBase !== undefined
-        ? ["--reverse", "--no-merges", "--max-count=100", logFormat, `${resolvedBase}..${headRef}`]
+        ? ["--reverse", "--no-merges", "--max-count=100", logFormat, `${resolvedBase}..${gitHeadRef}`]
         : section.source.kind === "commit"
-          ? ["-n", "1", logFormat, headRef]
-          : ["--reverse", "--no-merges", "--max-count=20", logFormat, headRef];
+          ? ["-n", "1", logFormat, gitHeadRef]
+          : ["--reverse", "--no-merges", "--max-count=20", logFormat, gitHeadRef];
 
-    const out = await git(repoDir, "log", logArgs);
+    const [out, numstatOut, countOut] = await Promise.all([
+      git(repoDir, "log", logArgs),
+      resolvedBase !== undefined
+        ? git(repoDir, "diff", ["--numstat", `${resolvedBase}...${gitHeadRef}`]).catch(() =>
+            Buffer.alloc(0),
+          )
+        : Promise.resolve(Buffer.alloc(0)),
+      resolvedBase !== undefined
+        ? git(repoDir, "rev-list", ["--count", "--no-merges", `${resolvedBase}..${gitHeadRef}`]).catch(
+            () => Buffer.alloc(0),
+          )
+        : Promise.resolve(Buffer.alloc(0)),
+    ]);
     const commits = parseLogCommitsZ(out);
+    const baseStats = resolvedBase !== undefined ? parseDiffNumstat(numstatOut) : undefined;
+    const parsedTotal = Number.parseInt(countOut.toString("utf8").trim(), 10);
+    const totalCommits =
+      resolvedBase !== undefined && Number.isFinite(parsedTotal) ? parsedTotal : commits.length;
+
+    let displayBaseRef = resolvedBase;
+
+    if (resolvedBase !== undefined && commitHashPattern.test(resolvedBase)) {
+      const refsOut = await git(repoDir, "for-each-ref", [
+        "--points-at",
+        resolvedBase,
+        "--format=%(refname:short)",
+        "refs/remotes",
+        "refs/heads",
+      ]).catch(() => Buffer.alloc(0));
+      const matchedRefs = refsOut
+        .toString("utf8")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.endsWith("/HEAD"));
+      const preferred =
+        matchedRefs.find((r) => r.startsWith("upstream/")) ??
+        matchedRefs.find((r) => r.startsWith("origin/")) ??
+        matchedRefs[0];
+
+      if (preferred !== undefined) {
+        displayBaseRef = preferred;
+      }
+    }
 
     return {
       resolvedDirectory: repoDir,
       branch,
-      ...(resolvedBase !== undefined ? { baseRef: resolvedBase } : {}),
-      headRef,
+      ...(displayBaseRef !== undefined ? { baseRef: displayBaseRef } : {}),
+      headRef: displayHeadRef,
+      ...(baseStats !== undefined ? { baseStats } : {}),
+      totalCommits,
       commits,
     };
   } catch (error) {
@@ -1002,4 +1148,184 @@ export async function discoverWorkspaceGitRepos({
   }
 
   return { repos };
+}
+
+const remoteUrlPattern =
+  /^(?:[a-z+]+:\/\/(?<authority>[^/]+)\/|(?<login>[^/:]+):(?!\/\/))\/*(?<path>.*?)(?:\.git)?\/*$/iu;
+const prUrlPattern = /https?:\/\/[^\s)>"'`]+\/(?:pull|merge_requests)\/(\d+)\b[^\s)>"'`]*/giu;
+
+const repoPrPattern = /(?:[a-zA-Z0-9._-]+\/)?(?<repo>[a-zA-Z0-9._-]+)#(?<num>\d+)\b/u;
+const urlRepoPrPattern = /\/(?<repo>[^/]+)\/(?:pull|merge_requests)\/(?<num>\d+)\b/iu;
+
+function shortPrLabelOf(section: ReviewSection, prUrl?: string, prNumber?: string): string {
+  const trimmed = section.label.trim();
+  const labelPr = repoPrPattern.exec(trimmed)?.groups;
+
+  if (labelPr?.["repo"] && labelPr["num"]) {
+    return `${labelPr["repo"]}#${labelPr["num"]}`;
+  }
+
+  if (prUrl !== undefined) {
+    const urlPr = urlRepoPrPattern.exec(prUrl)?.groups;
+
+    if (urlPr?.["repo"] && urlPr["num"]) {
+      return `${urlPr["repo"]}#${urlPr["num"]}`;
+    }
+  }
+
+  const head = trimmed
+    .split(/\s+[—–-]\s+|[:：]\s*/u)[0]
+    ?.replace(/\s*\((?:OPEN|CLOSED|MERGED|DRAFT)\)\s*$/iu, "")
+    .trim();
+
+  if (head !== undefined && head.length > 0 && head.length <= 24) {
+    return head;
+  }
+
+  if (prNumber !== undefined && prNumber.length > 0) {
+    const repoName = section.directory.split("/").filter(Boolean).at(-1) ?? section.id;
+
+    return `${repoName}#${prNumber}`;
+  }
+
+  return (head && head.length > 0 ? head : trimmed).slice(0, 24);
+}
+
+function prUrlFromRemoteUrl(remoteUrl: string, prNumber: string): string | null {
+  const groups = remoteUrlPattern.exec(remoteUrl.trim())?.groups;
+  const repoPath = groups?.["path"]?.replace(/^\/+|\/+$/gu, "");
+
+  if (repoPath === undefined || repoPath.length === 0 || !repoPath.includes("/")) {
+    return null;
+  }
+
+  const rawHost = [groups?.["authority"] ?? "", groups?.["login"] ?? ""]
+    .join("")
+    .replaceAll(/.*@|:\d*$/gu, "")
+    .toLowerCase();
+
+  if (rawHost.length === 0) {
+    return null;
+  }
+
+  const host = rawHost === "ssh.github.com" ? "github.com" : rawHost;
+  const segment = host.includes("gitlab") ? "-/merge_requests" : "pull";
+
+  return `https://${host}/${repoPath}/${segment}/${prNumber}`;
+}
+
+function extractPrUrls(text: string): { url: string; number: string }[] {
+  const found: { url: string; number: string }[] = [];
+
+  for (const match of text.matchAll(prUrlPattern)) {
+    const url = match[0];
+    const number = match[1];
+
+    if (url !== undefined && number !== undefined) {
+      found.push({ url, number });
+    }
+  }
+
+  return found;
+}
+
+export async function resolveAiReviewSectionLinks({
+  workspaceDirectory,
+  sections,
+  summary,
+}: RpcInput<typeof aiReviewSectionLinksRpc>): Promise<RpcOutput<typeof aiReviewSectionLinksRpc>> {
+  const summaryUrls = summary !== undefined ? extractPrUrls(summary) : [];
+  const links: SectionPrLink[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const section of sections) {
+    const explicit = section.prUrl?.trim();
+
+    if (explicit !== undefined && /^https?:\/\//iu.test(explicit)) {
+      if (!seenUrls.has(explicit)) {
+        seenUrls.add(explicit);
+        const numMatch = /\/(?:pull|merge_requests)\/(\d+)/iu.exec(explicit);
+
+        links.push({
+          sectionId: section.id,
+          label: shortPrLabelOf(section, explicit, numMatch?.[1]),
+          url: explicit,
+        });
+      }
+
+      continue;
+    }
+
+    const sectionUrls = extractPrUrls(`${section.label}\n${section.summary ?? ""}`);
+    const firstInSection = sectionUrls[0];
+
+    if (firstInSection !== undefined) {
+      if (!seenUrls.has(firstInSection.url)) {
+        seenUrls.add(firstInSection.url);
+        links.push({
+          sectionId: section.id,
+          label: shortPrLabelOf(section, firstInSection.url, firstInSection.number),
+          url: firstInSection.url,
+        });
+      }
+
+      continue;
+    }
+
+    const prNumMatch = /#(\d+)\b/u.exec(section.label);
+    const prNumber = prNumMatch?.[1];
+
+    if (prNumber === undefined) {
+      continue;
+    }
+
+    const summaryMatch = summaryUrls.find((item) => item.number === prNumber);
+
+    if (summaryMatch !== undefined) {
+      if (!seenUrls.has(summaryMatch.url)) {
+        seenUrls.add(summaryMatch.url);
+        links.push({
+          sectionId: section.id,
+          label: shortPrLabelOf(section, summaryMatch.url, prNumber),
+          url: summaryMatch.url,
+        });
+      }
+
+      continue;
+    }
+
+    // Strictly local `git config` remote lookup (zero network calls) to turn e.g. Utility#170 into
+    // https://github.com/OpenXiangShan/Utility/pull/170 when the local clone has upstream/origin.
+    const candidateDir = resolveSectionDirectory(
+      workspaceDirectory,
+      section.git?.worktree ?? section.directory,
+    );
+    const remotes = (await remotesConfigured(candidateDir).catch(() => [])).filter(
+      (item) => item.remote.length > 0 && item.url.length > 0,
+    );
+    const orderedRemotes = [
+      ...remotes.filter((r) => r.remote === "upstream"),
+      ...remotes.filter((r) => r.remote === "origin"),
+      ...remotes.filter((r) => r.remote !== "upstream" && r.remote !== "origin"),
+    ];
+
+    for (const remote of orderedRemotes) {
+      const built = prUrlFromRemoteUrl(remote.url, prNumber);
+
+      if (built !== null) {
+        if (!seenUrls.has(built)) {
+          seenUrls.add(built);
+          links.push({
+            sectionId: section.id,
+            label: shortPrLabelOf(section, built, prNumber),
+            url: built,
+          });
+        }
+
+        break;
+      }
+    }
+  }
+
+  return { links };
 }
