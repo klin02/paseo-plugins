@@ -173,6 +173,69 @@ export function useKeys(
   );
 }
 
+const uniqueKeySession = Math.random().toString(36).slice(2, 8);
+let nextUniqueKeyId = 0;
+
+// Generates a DOM-unique id across multiple mounted React roots/tabs so selector lookups never collide.
+export function createUniqueKeyId(prefix = "cr-key"): string {
+  nextUniqueKeyId += 1;
+
+  return `${prefix}-${uniqueKeySession}-${String(nextUniqueKeyId)}`;
+}
+
+function isPageElement(node: unknown): node is PageElement {
+  return (
+    typeof node === "object" &&
+    node !== null &&
+    "addEventListener" in node &&
+    typeof (node as { addEventListener?: unknown }).addEventListener === "function" &&
+    "removeEventListener" in node &&
+    typeof (node as { removeEventListener?: unknown }).removeEventListener === "function"
+  );
+}
+
+// Calls the latest listener on `keydown` for a mounted element, binding directly to the node
+// received from a React callback ref (immune to conditional mount/remount and multi-root ID
+// collisions) with a globally unique ID fallback. Defaults to capture phase so inner TextInput
+// handlers cannot swallow Enter before it is handled.
+export function useElementKeys(
+  node: unknown,
+  fallbackId: string | undefined,
+  listener: (event: PageKeyboardEvent, own: boolean) => boolean,
+  capture = true,
+): void {
+  const latest = useLatest(listener);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") {
+      return () => {};
+    }
+
+    const element = isPageElement(node)
+      ? node
+      : fallbackId !== undefined
+        ? document.querySelector(`#${CSS.escape(fallbackId)}`)
+        : null;
+
+    if (element === null) {
+      return () => {};
+    }
+
+    function listen(event: PageKeyboardEvent): void {
+      if (latest.current(event, event.target === element)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }
+
+    element.addEventListener("keydown", listen, capture);
+
+    return () => {
+      element.removeEventListener("keydown", listen, capture);
+    };
+  }, [node, fallbackId, latest, capture]);
+}
+
 // Calls the latest listener with the command each key pressed in the element with the id gives in
 // the place, whether focus was on the element itself, and whether the key is held down, as
 // useKeys does. A key held down whose command runs only once does nothing.

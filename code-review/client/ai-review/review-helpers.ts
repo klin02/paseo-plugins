@@ -1218,7 +1218,7 @@ export function shouldSendOnKey(event: ReviewKeyPress, enterBehavior: EnterBehav
   }
 
   if (enterBehavior === "send") {
-    return !event.shiftKey;
+    return !event.shiftKey && !event.altKey;
   }
 
   return (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey;

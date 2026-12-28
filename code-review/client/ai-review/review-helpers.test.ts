@@ -309,7 +309,10 @@ describe("shouldSendOnKey", () => {
 
   it("sends on Enter and inserts newline on Shift+Enter in default send mode", () => {
     expect(shouldSendOnKey(base, "send")).toBe(true);
+    expect(shouldSendOnKey({ ...base, ctrlKey: true }, "send")).toBe(true);
+    expect(shouldSendOnKey({ ...base, metaKey: true }, "send")).toBe(true);
     expect(shouldSendOnKey({ ...base, shiftKey: true }, "send")).toBe(false);
+    expect(shouldSendOnKey({ ...base, altKey: true }, "send")).toBe(false);
     expect(shouldSendOnKey({ ...base, isComposing: true }, "send")).toBe(false);
     expect(shouldSendOnKey({ ...base, keyCode: 229 }, "send")).toBe(false);
   });

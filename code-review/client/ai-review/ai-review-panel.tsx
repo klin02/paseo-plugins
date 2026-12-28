@@ -3,7 +3,7 @@ import { openExternalUrl, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactElement } from "react";
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Linking,
   Pressable,
@@ -35,12 +35,11 @@ import {
 } from "../../shared/settings";
 import { monospace } from "../diff-styles";
 import { FontSizesContext } from "../fonts";
-import { useKeys } from "../keyboard";
 import { whileShown } from "../shown";
 import { Subscribed } from "../subscribed";
 import { tintOf } from "../tints";
 import { hasVisibleDwellSupport, readStorageJson, writeStorageJson } from "../web";
-import { ActiveReplyContext, EnterBehaviorContext } from "./annotation-card";
+import { ActiveReplyContext, EnterBehaviorContext, KeySubmitView } from "./annotation-card";
 import {
   categoryMeta,
   detectReviewUpdates,
@@ -651,7 +650,6 @@ export function AiReviewPanel({
 }: AiReviewPanelProps): ReactElement {
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
-  const globalInputId = useId();
   const paseo = usePaseo();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -2141,18 +2139,6 @@ export function AiReviewPanel({
     setDiffModeOverride(next);
   };
 
-  useKeys(globalInputId, (event) => {
-    if (!shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    if (!sending && (drafts.length > 0 || globalNote.trim().length > 0)) {
-      void sendAllFeedback();
-    }
-
-    return true;
-  });
-
   const diffModeLabel =
     diffMode === "auto" ? "Diff: 自动" : diffMode === "split" ? "Diff: 并排" : "Diff: 内联";
 
@@ -2776,7 +2762,20 @@ export function AiReviewPanel({
                 </Pressable>
               </View>
               <View style={styles.globalDockRow}>
-                <View nativeID={globalInputId} style={styles.globalInputWrap}>
+                <KeySubmitView
+                  style={styles.globalInputWrap}
+                  onKeyDown={(event) => {
+                    if (!shouldSendOnKey(event, enterBehavior)) {
+                      return false;
+                    }
+
+                    if (!event.repeat && !sending && (drafts.length > 0 || globalNote.trim().length > 0)) {
+                      void sendAllFeedback();
+                    }
+
+                    return true;
+                  }}
+                >
                   <TextInput
                     ref={globalInputRef}
                     multiline
@@ -2791,7 +2790,7 @@ export function AiReviewPanel({
                     }
                     placeholderTextColor={theme.colors.foregroundMuted}
                   />
-                </View>
+                </KeySubmitView>
                 <View style={styles.globalActions}>
                   <Pressable
                     accessibilityRole="button"

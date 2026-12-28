@@ -1,12 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import {
   createContext,
   useCallback,
   useContext,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -18,13 +17,15 @@ import {
   TextInput,
   View,
   processColor,
+  type StyleProp,
   type TextInput as NativeTextInput,
+  type ViewStyle,
 } from "react-native";
 
 import type { LineComment, ReviewAnnotation, ThreadReply } from "../../shared/ai-review";
 import type { EnterBehavior } from "../../shared/settings";
 import { FontSizesContext } from "../fonts";
-import { useKeys } from "../keyboard";
+import { createUniqueKeyId, useElementKeys, type PageKeyboardEvent } from "../keyboard";
 import { tintOf } from "../tints";
 import { scrollElementIntoContainer, useStuckAtBottom, useVisibleDwell } from "../web";
 import {
@@ -46,6 +47,30 @@ export const ActiveReplyContext = createContext<ActiveReplyState>({
   activeReplyAnnotationId: null,
   onActivateReply: () => {},
 });
+
+// Wraps an input container inside the exact conditional branch where the TextInput renders so the
+// keydown listener always binds to the live mounted node (surviving collapse/expand, draft->sent,
+// edit toggles, global dock toggles, and multi-tab panels).
+export function KeySubmitView({
+  onKeyDown,
+  style,
+  children,
+}: {
+  onKeyDown: (event: PageKeyboardEvent) => boolean;
+  style?: StyleProp<ViewStyle>;
+  children: ReactNode;
+}): ReactElement {
+  const [node, setNode] = useState<unknown>(null);
+  const [boxId] = useState(() => createUniqueKeyId("cr-input"));
+
+  useElementKeys(node, boxId, onKeyDown, true);
+
+  return (
+    <View ref={setNode} nativeID={boxId} style={style}>
+      {children}
+    </View>
+  );
+}
 
 function useEnsureBoxInView(boxId: string): { ensure: () => void; cancel: () => void } {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -202,8 +227,7 @@ export function AnnotationCard({
   const enterBehavior = useContext(EnterBehaviorContext);
   const scrollContainerId = useContext(ScrollContainerIdContext);
   const { activeReplyAnnotationId, onActivateReply } = useContext(ActiveReplyContext);
-  const replyInputId = useId();
-  const composerBoxId = useId();
+  const [composerBoxId] = useState(() => createUniqueKeyId("cr-composer"));
   const inputRef = useRef<NativeTextInput>(null);
   const isFocusedRef = useRef(false);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -567,18 +591,6 @@ export function AnnotationCard({
     }
   }
 
-  useKeys(replyInputId, (event) => {
-    if (!shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    if (hasDraft && !busy && !sending) {
-      void submitImmediate();
-    }
-
-    return true;
-  });
-
   return (
     <View nativeID={cardAnchorId} style={styles.card}>
       <View style={styles.headerRow}>
@@ -725,7 +737,19 @@ export function AnnotationCard({
           ) : null}
 
           <View nativeID={composerBoxId} style={[styles.composer, isSticky && styles.composerSticky]}>
-            <View nativeID={replyInputId}>
+            <KeySubmitView
+              onKeyDown={(event) => {
+                if (!shouldSendOnKey(event, enterBehavior)) {
+                  return false;
+                }
+
+                if (!event.repeat && hasDraft && !busy && !sending) {
+                  void submitImmediate();
+                }
+
+                return true;
+              }}
+            >
               <TextInput
                 ref={inputRef}
                 multiline
@@ -775,7 +799,7 @@ export function AnnotationCard({
                 }
                 placeholderTextColor={theme.colors.foregroundMuted}
               />
-            </View>
+            </KeySubmitView>
             <View style={styles.composerFooter}>
               <Text style={styles.statusHint}>
                 {hasDraft
@@ -854,10 +878,8 @@ export function LineCommentCard({
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
   const scrollContainerId = useContext(ScrollContainerIdContext);
-  const editInputId = useId();
-  const editBoxId = useId();
-  const replyInputId = useId();
-  const replyBoxId = useId();
+  const [editBoxId] = useState(() => createUniqueKeyId("cr-edit-box"));
+  const [replyBoxId] = useState(() => createUniqueKeyId("cr-reply-box"));
   const replyInputRef = useRef<NativeTextInput>(null);
   const cardAnchorId =
     scrollContainerId !== null ? `${scrollContainerId}__cmt:${comment.id}` : undefined;
@@ -934,34 +956,6 @@ export function LineCommentCard({
       setBusyFollowUp(false);
     }
   }
-
-  useKeys(editInputId, (event) => {
-    if (!editing || !shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    const trimmed = text.trim();
-
-    if (trimmed.length > 0) {
-      void onEdit(trimmed).then(() => {
-        setEditing(false);
-      });
-    }
-
-    return true;
-  });
-
-  useKeys(replyInputId, (event) => {
-    if (!shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    if (hasDraft && !busyFollowUp && !sending) {
-      void submitFollowUp();
-    }
-
-    return true;
-  });
 
   const styles = useMemo(
     () =>
@@ -1263,7 +1257,23 @@ export function LineCommentCard({
 
       {collapsed ? null : editing ? (
         <View nativeID={editBoxId} style={{ gap: 6 }}>
-          <View nativeID={editInputId}>
+          <KeySubmitView
+            onKeyDown={(event) => {
+              if (!shouldSendOnKey(event, enterBehavior)) {
+                return false;
+              }
+
+              const trimmed = text.trim();
+
+              if (!event.repeat && trimmed.length > 0) {
+                void onEdit(trimmed).then(() => {
+                  setEditing(false);
+                });
+              }
+
+              return true;
+            }}
+          >
             <TextInput
               multiline
               autoFocus
@@ -1283,9 +1293,14 @@ export function LineCommentCard({
                 ensureEditInView.cancel();
               }}
               style={styles.input}
+              placeholder={
+                enterBehavior === "send"
+                  ? "编辑意见，Enter 保存，Shift+Enter 换行…"
+                  : "编辑意见，Enter 换行，Ctrl/⌘+Enter 保存…"
+              }
               placeholderTextColor={theme.colors.foregroundMuted}
             />
-          </View>
+          </KeySubmitView>
           <View style={styles.btnRow}>
             <Pressable
               accessibilityRole="button"
@@ -1370,7 +1385,19 @@ export function LineCommentCard({
           onChangeDraftText !== undefined &&
           onSendFollowUpReply !== undefined ? (
             <View nativeID={replyBoxId} style={{ gap: 6, paddingTop: 4 }}>
-              <View nativeID={replyInputId}>
+              <KeySubmitView
+                onKeyDown={(event) => {
+                  if (!shouldSendOnKey(event, enterBehavior)) {
+                    return false;
+                  }
+
+                  if (!event.repeat && hasDraft && !busyFollowUp && !sending) {
+                    void submitFollowUp();
+                  }
+
+                  return true;
+                }}
+              >
                 <TextInput
                   ref={replyInputRef}
                   multiline
@@ -1398,7 +1425,7 @@ export function LineCommentCard({
                   }
                   placeholderTextColor={theme.colors.foregroundMuted}
                 />
-              </View>
+              </KeySubmitView>
               <View style={styles.composerFooter}>
                 <Text style={styles.statusHint}>
                   {hasDraft ? (savingDraft ? "准备发送…" : "已填写 · 将随全局一起发送") : ""}
@@ -1460,8 +1487,7 @@ export function InlineLineCommentComposer({
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
   const enterBehavior = useContext(EnterBehaviorContext);
-  const inlineInputId = useId();
-  const inlineBoxId = useId();
+  const [inlineBoxId] = useState(() => createUniqueKeyId("cr-inline-box"));
   const ensureInlineInView = useEnsureBoxInView(inlineBoxId);
   const [inlineFocused, setInlineFocused] = useState(false);
   const [body, setBody] = useState("");
@@ -1470,23 +1496,6 @@ export function InlineLineCommentComposer({
   useEffect(() => {
     ensureInlineInView.ensure();
   }, [ensureInlineInView]);
-
-  useKeys(inlineInputId, (event) => {
-    if (!shouldSendOnKey(event, enterBehavior)) {
-      return false;
-    }
-
-    const trimmed = body.trim();
-
-    if (trimmed.length > 0 && !busy && !sending) {
-      setBusy(true);
-      void onSendImmediate(trimmed).finally(() => {
-        setBusy(false);
-      });
-    }
-
-    return true;
-  });
 
   const styles = useMemo(
     () =>
@@ -1552,7 +1561,24 @@ export function InlineLineCommentComposer({
       <Text style={styles.label}>
         在 {path} ({formatLineRange(line, line, side)}) 添加行内意见
       </Text>
-      <View nativeID={inlineInputId}>
+      <KeySubmitView
+        onKeyDown={(event) => {
+          if (!shouldSendOnKey(event, enterBehavior)) {
+            return false;
+          }
+
+          const trimmed = body.trim();
+
+          if (!event.repeat && trimmed.length > 0 && !busy && !sending) {
+            setBusy(true);
+            void onSendImmediate(trimmed).finally(() => {
+              setBusy(false);
+            });
+          }
+
+          return true;
+        }}
+      >
         <TextInput
           multiline
           autoFocus
@@ -1579,7 +1605,7 @@ export function InlineLineCommentComposer({
           }
           placeholderTextColor={theme.colors.foregroundMuted}
         />
-      </View>
+      </KeySubmitView>
       <View style={styles.btns}>
         <Pressable accessibilityRole="button" onPress={onCancel}>
           <Text style={styles.cancelText}>取消</Text>
