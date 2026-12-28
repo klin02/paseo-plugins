@@ -742,8 +742,6 @@ export function AiReviewPanel({
       workspaceDirectory,
       activeReview?.id ?? null,
       activeReview?.sections.map((s) => `${s.id}:${s.label}:${s.directory}:${s.prUrl ?? ""}`) ?? [],
-      activeReview?.summary ?? "",
-      refreshToken,
     ],
     enabled: activeReview !== undefined,
     queryFn: () =>
@@ -754,8 +752,23 @@ export function AiReviewPanel({
             sections: activeReview.sections,
             summary: activeReview.summary,
           }),
+    gcTime: 60_000,
     placeholderData: (previousData) => previousData,
   });
+
+  const prevLinksRefreshRef = useRef(refreshToken);
+
+  useEffect(() => {
+    if (prevLinksRefreshRef.current === refreshToken) {
+      return;
+    }
+
+    prevLinksRefreshRef.current = refreshToken;
+
+    if (activeReview !== undefined) {
+      void prLinksQuery.refetch();
+    }
+  }, [refreshToken, activeReview, prLinksQuery]);
 
   const prLinks = prLinksQuery.data?.links ?? [];
   const prLinkBySectionId = useMemo(
@@ -876,6 +889,14 @@ export function AiReviewPanel({
 
   // Detect live AI updates (new AI replies, updated explanations, new global replies) while user reads.
   useEffect(() => {
+    const liveIds = new Set(reviews.map((item) => item.id));
+
+    for (const id of prevReviewByIdRef.current.keys()) {
+      if (!liveIds.has(id)) {
+        prevReviewByIdRef.current.delete(id);
+      }
+    }
+
     if (activeReview === undefined) {
       return;
     }
@@ -927,7 +948,7 @@ export function AiReviewPanel({
         { variant: "success" },
       );
     }
-  }, [activeReview, toast]);
+  }, [activeReview, reviews, toast]);
 
   // Auto-clear global update reminder once user views the Overview tab or expanded global summary.
   useEffect(() => {

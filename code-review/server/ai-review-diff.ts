@@ -17,6 +17,7 @@ import type {
   aiReviewSectionDiffRpc,
   aiReviewSectionLinksRpc,
 } from "../shared/ai-review";
+import { collapsed, generatedPaths } from "./collapse";
 import { diffOf } from "./diff";
 import { ignoringWhitespace, type Changes } from "./file-changes";
 import { git } from "./git";
@@ -420,6 +421,7 @@ export async function readAiReviewSectionDiff({
   hideWhitespace,
   commitHash,
   gitOverride,
+  expandPaths,
 }: RpcInput<typeof aiReviewSectionDiffRpc>): Promise<RpcOutput<typeof aiReviewSectionDiffRpc>> {
   const mergedGit = effectiveGitTarget(section, gitOverride);
   const resolvedDirectory = resolveSectionDirectory(
@@ -428,6 +430,7 @@ export async function readAiReviewSectionDiff({
   );
   const trimmedCommit = commitHash?.trim();
   const isSingleCommit = trimmedCommit !== undefined && trimmedCommit.length > 0;
+  const expandedSet = new Set((expandPaths ?? []).map(normalizeRelPath));
   const filterSet =
     !isSingleCommit && section.files !== undefined && section.files.length > 0
       ? new Set(section.files.map(normalizeRelPath))
@@ -439,7 +442,8 @@ export async function readAiReviewSectionDiff({
     );
     const files: SectionFileDiff[] = await highlightedTogether((highlight) =>
       parsed.map(async ({ path, diff }) => {
-        const shown = await highlight(diff, path, false);
+        const prepared = expandedSet.has(path) ? diff : collapsed(diff, false);
+        const shown = await highlight(prepared, path, false);
 
         return { ...shown, path };
       }),
@@ -489,20 +493,33 @@ export async function readAiReviewSectionDiff({
       }
     }
 
-    const rawResults = await Promise.all(
-      filtered.map(async (entry) => {
-        try {
-          const read = await readSingleGitDiff(resolvedDirectory, baseArgs, entry, hideWhitespace);
+    const [generated, rawResults] = await Promise.all([
+      filtered.length > 0
+        ? generatedPaths(
+            resolvedDirectory,
+            filtered.map((entry) => entry.path),
+          ).catch(() => new Set<string>())
+        : Promise.resolve(new Set<string>()),
+      Promise.all(
+        filtered.map(async (entry) => {
+          try {
+            const read = await readSingleGitDiff(
+              resolvedDirectory,
+              baseArgs,
+              entry,
+              hideWhitespace,
+            );
 
-          return { path: entry.path, read };
-        } catch (error) {
-          return {
-            path: entry.path,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }),
-    );
+            return { path: entry.path, read };
+          } catch (error) {
+            return {
+              path: entry.path,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }),
+      ),
+    ]);
 
     const files: SectionFileDiff[] = await highlightedTogether((highlight) =>
       rawResults.map(async (item) => {
@@ -510,7 +527,10 @@ export async function readAiReviewSectionDiff({
           return { path: item.path, error: item.error };
         }
 
-        const shown = await highlight(item.read, item.path, false);
+        const prepared = expandedSet.has(item.path)
+          ? item.read
+          : collapsed(item.read, generated.has(item.path));
+        const shown = await highlight(prepared, item.path, false);
 
         return { ...shown, path: item.path };
       }),

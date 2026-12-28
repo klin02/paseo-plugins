@@ -143,6 +143,48 @@ describe("readAiReviewSectionDiff across multiple subdirectories", () => {
 
     expect(diffPatch.files).toHaveLength(1);
     expect(diffPatch.files[0]?.path).toBe("note.txt");
+
+    // Large (>1000 changed lines) and generated lockfiles collapse by default to save client memory,
+    // while preserving line stats and expanding on demand via expandPaths.
+    const bigLines = Array.from({ length: 1050 }, (_, idx) => `export const v${String(idx)} = ${String(idx)};`).join("\n");
+
+    writeFileSync(join(subA, "huge.ts"), `${bigLines}\n`);
+    writeFileSync(join(subA, "package-lock.json"), '{"lockfileVersion":3}\n');
+    execFileSync("git", ["add", "huge.ts", "package-lock.json"], { cwd: subA });
+
+    const collapsedDiff = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: {
+        id: "sub-a-large",
+        label: "Sub A Large",
+        directory: "sub-a",
+        source: { kind: "staged" },
+      },
+    });
+
+    const hugeFile = collapsedDiff.files.find((f) => f.path === "huge.ts");
+    const lockFile = collapsedDiff.files.find((f) => f.path === "package-lock.json");
+
+    expect(hugeFile && !("error" in hugeFile) && hugeFile.collapsed).toBe("large");
+    expect(hugeFile && !("error" in hugeFile) && hugeFile.hunks).toEqual([]);
+    expect(hugeFile && !("error" in hugeFile) && hugeFile.added).toBe(1050);
+    expect(lockFile && !("error" in lockFile) && lockFile.collapsed).toBe("generated");
+    expect(lockFile && !("error" in lockFile) && lockFile.hunks).toEqual([]);
+
+    const expandedDiff = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: {
+        id: "sub-a-large",
+        label: "Sub A Large",
+        directory: "sub-a",
+        source: { kind: "staged" },
+      },
+      expandPaths: ["huge.ts"],
+    });
+    const expandedHuge = expandedDiff.files.find((f) => f.path === "huge.ts");
+
+    expect(expandedHuge && !("error" in expandedHuge) && expandedHuge.collapsed).toBeUndefined();
+    expect(expandedHuge && !("error" in expandedHuge) && expandedHuge.hunks.length).toBeGreaterThan(0);
   });
 });
 

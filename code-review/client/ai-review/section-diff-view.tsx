@@ -142,6 +142,32 @@ export interface SectionDiffViewProps {
   theme: PluginTheme;
 }
 
+function quickTextHash(text: string): string {
+  let hash = 2166136261;
+
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  return (hash >>> 0).toString(36);
+}
+
+function sectionSourceCacheKey(source: ReviewSection["source"]): string {
+  switch (source.kind) {
+    case "working":
+    case "staged":
+    case "unstaged":
+      return source.kind;
+    case "commit":
+      return `commit:${source.commit}`;
+    case "range":
+      return `range:${source.from}..${source.to ?? ""}`;
+    case "patch":
+      return `patch:${String(source.patch.length)}:${quickTextHash(source.patch)}`;
+  }
+}
+
 function lineNumberOnSide(line: NumberedLine, side: "new" | "old"): number | undefined {
   return side === "old" ? line.oldNumber : line.newNumber;
 }
@@ -765,7 +791,10 @@ function FileCard({
   unreadCommentIds,
   newAgentReplyCommentIds,
   hasDiffUpdate,
+  defaultCollapsed = false,
+  forceExpanded = false,
   expandForTarget,
+  onExpandLargeFile,
   onClearDiffUpdate,
   onClearAnnotationUnread,
   onClearCommentUnread,
@@ -806,7 +835,10 @@ function FileCard({
   unreadCommentIds: ReadonlySet<string>;
   newAgentReplyCommentIds: ReadonlySet<string>;
   hasDiffUpdate: boolean;
+  defaultCollapsed?: boolean | undefined;
+  forceExpanded?: boolean | undefined;
   expandForTarget: boolean;
+  onExpandLargeFile: (path: string) => void;
   onClearDiffUpdate: () => void;
   onClearAnnotationUnread: (annotationId: string) => void;
   onClearCommentUnread: (commentId: string) => void;
@@ -839,17 +871,22 @@ function FileCard({
   const fonts = useContext(FontSizesContext);
   const scrollContainerId = useContext(ScrollContainerIdContext);
   const fileAnchorId = useId();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
 
   useVisibleDwell(fileAnchorId, scrollContainerId, hasDiffUpdate, onClearDiffUpdate, 1200);
 
+  const isError = "error" in file;
+  const serverCollapsedKind = !isError ? file.collapsed : undefined;
+
   useEffect(() => {
-    if (expandForTarget) {
+    if (expandForTarget || forceExpanded) {
       setCollapsed(false);
     }
-  }, [expandForTarget]);
 
-  const isError = "error" in file;
+    if (expandForTarget && serverCollapsedKind !== undefined) {
+      onExpandLargeFile(file.path);
+    }
+  }, [expandForTarget, forceExpanded, serverCollapsedKind, onExpandLargeFile, file.path]);
   const layout = useMemo(
     () =>
       isError
@@ -988,6 +1025,35 @@ function FileCard({
           fontSize: fonts.text,
           color: theme.colors.foregroundMuted,
         },
+        collapsedNoticeRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+          padding: 12,
+          borderTopWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        },
+        collapsedNoticeText: {
+          fontSize: fonts.small,
+          color: theme.colors.foregroundMuted,
+          flexShrink: 1,
+        },
+        expandLargeBtn: {
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.accent), 0.45) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.accent), 0.1) ?? theme.colors.surface1,
+        },
+        expandLargeBtnText: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.accent,
+        },
         errorText: {
           padding: 12,
           borderTopWidth: 1,
@@ -1107,6 +1173,23 @@ function FileCard({
 
           {isError ? (
             <Text style={styles.errorText}>读取 Diff 失败: {file.error}</Text>
+          ) : file.collapsed !== undefined ? (
+            <View style={styles.collapsedNoticeRow}>
+              <Text style={styles.collapsedNoticeText}>
+                {file.collapsed === "generated"
+                  ? `生成文件 / 锁文件（+${String(file.added)} -${String(file.removed)}），已默认折叠以节省主机内存`
+                  : `单文件改动较大（+${String(file.added)} -${String(file.removed)} 行），已默认折叠以节省主机内存`}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.expandLargeBtn}
+                onPress={() => {
+                  onExpandLargeFile(file.path);
+                }}
+              >
+                <Text style={styles.expandLargeBtnText}>展开完整 Diff</Text>
+              </Pressable>
+            </View>
           ) : file.hunks.length === 0 ? (
             <Text style={styles.notice}>
               {file.kind === "binary"
@@ -1314,6 +1397,8 @@ export function SectionDiffView({
   const [guidePaneOpen, setGuidePaneOpen] = useState(true);
   const [commitsOpen, setCommitsOpen] = useState(false);
   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null);
+  const [expandedLargePaths, setExpandedLargePaths] = useState<readonly string[]>([]);
+  const [expandAllQuietFiles, setExpandAllQuietFiles] = useState(false);
   const [editingGitBinding, setEditingGitBinding] = useState(false);
   const [gitBindingDraft, setGitBindingDraft] = useState("");
   const [activeGuideKey, setActiveGuideKey] = useState<string | null>(null);
@@ -1325,12 +1410,31 @@ export function SectionDiffView({
   const anchorOffsetsRef = useRef(new Map<string, { path: string; yInFile: number }>());
   const fileVersionsBySectionRef = useRef(new Map<string, Map<string, string>>());
 
-  // Reset per-commit filter when switching sections.
+  const handleExpandLargeFile = useCallback((path: string) => {
+    setExpandedLargePaths((curr) => (curr.includes(path) ? curr : [...curr, path]));
+  }, []);
+
+  // Reset per-section transient state and drop stale layout offset caches when switching sections.
   useEffect(() => {
     setCommitsOpen(false);
     setSelectedCommitHash(null);
+    setExpandedLargePaths([]);
+    setExpandAllQuietFiles(false);
     setEditingGitBinding(false);
+    fileOffsetsRef.current.clear();
+    anchorOffsetsRef.current.clear();
   }, [review.id, section.id]);
+
+  useEffect(() => {
+    fileVersionsBySectionRef.current.clear();
+  }, [review.id]);
+
+  const sourceKey = useMemo(() => sectionSourceCacheKey(section.source), [section.source]);
+  const filesWhitelistKey = useMemo(() => section.files?.join("\0") ?? "", [section.files]);
+  const expandedPathsKey = useMemo(
+    () => [...expandedLargePaths].toSorted().join("\0"),
+    [expandedLargePaths],
+  );
 
   const commitsQuery = useQuery({
     queryKey: [
@@ -1339,10 +1443,13 @@ export function SectionDiffView({
       workspaceDirectory,
       section.id,
       section.directory,
-      section.source.kind === "patch" ? "patch" : section.source,
-      section.git,
-      gitOverride,
-      refreshToken,
+      section.source.kind === "patch" ? "patch" : sourceKey,
+      section.git?.worktree ?? "",
+      section.git?.branch ?? "",
+      section.git?.baseBranch ?? "",
+      gitOverride?.worktree ?? "",
+      gitOverride?.branch ?? "",
+      gitOverride?.baseBranch ?? "",
     ],
     queryFn: () =>
       readSectionCommits({
@@ -1350,6 +1457,7 @@ export function SectionDiffView({
         section,
         ...(gitOverride !== undefined ? { gitOverride } : {}),
       }),
+    gcTime: 60_000,
     placeholderData: (previousData) => previousData,
   });
 
@@ -1370,11 +1478,19 @@ export function SectionDiffView({
       "ai-code-review",
       "section-diff",
       workspaceDirectory,
-      section,
-      gitOverride,
+      section.id,
+      section.directory,
+      sourceKey,
+      filesWhitelistKey,
+      section.git?.worktree ?? "",
+      section.git?.branch ?? "",
+      section.git?.baseBranch ?? "",
+      gitOverride?.worktree ?? "",
+      gitOverride?.branch ?? "",
+      gitOverride?.baseBranch ?? "",
       selectedCommit?.hash ?? null,
       hideWhitespace,
-      refreshToken,
+      expandedPathsKey,
     ],
     queryFn: () =>
       readSectionDiff({
@@ -1383,9 +1499,24 @@ export function SectionDiffView({
         hideWhitespace,
         ...(selectedCommit !== undefined ? { commitHash: selectedCommit.hash } : {}),
         ...(gitOverride !== undefined ? { gitOverride } : {}),
+        ...(expandedLargePaths.length > 0 ? { expandPaths: [...expandedLargePaths] } : {}),
       }),
+    gcTime: 60_000,
     placeholderData: (previousData) => previousData,
   });
+
+  // Refresh in place when user clicks the top refresh button without creating new cache keys.
+  const prevRefreshTokenRef = useRef(refreshToken);
+
+  useEffect(() => {
+    if (prevRefreshTokenRef.current === refreshToken) {
+      return;
+    }
+
+    prevRefreshTokenRef.current = refreshToken;
+    void diffQuery.refetch();
+    void commitsQuery.refetch();
+  }, [refreshToken, diffQuery, commitsQuery]);
 
   useEffect(() => {
     if (selectedCommitHash !== null) {
@@ -2251,6 +2382,56 @@ export function SectionDiffView({
     );
   }
 
+  const totalDisplayedHunkLines = useMemo(() => {
+    let lines = 0;
+
+    for (const file of displayedFiles) {
+      if ("error" in file) {
+        continue;
+      }
+
+      for (const hunk of file.hunks) {
+        lines += hunk.lines.length;
+      }
+    }
+
+    return lines;
+  }, [displayedFiles]);
+
+  // On large multi-file "all files" views, start unannotated files collapsed so thousands of
+  // unused diff-line DOM nodes aren't mounted on the host until the user clicks them.
+  const shouldAutoCollapseQuiet =
+    selectedFile === null &&
+    !expandAllQuietFiles &&
+    (displayedFiles.length > 12 || totalDisplayedHunkLines > 1500);
+
+  const quietCollapsedCount = useMemo(() => {
+    if (!shouldAutoCollapseQuiet) {
+      return 0;
+    }
+
+    let count = 0;
+
+    for (const file of displayedFiles) {
+      const hasAnns = (annotationsByFile.get(file.path)?.length ?? 0) > 0;
+      const hasCmts = (commentsByFile.get(file.path)?.length ?? 0) > 0;
+      const hasUnread = selectedCommit === undefined && unreadDiffPaths.has(file.path);
+
+      if (!hasAnns && !hasCmts && !hasUnread) {
+        count += 1;
+      }
+    }
+
+    return count;
+  }, [
+    shouldAutoCollapseQuiet,
+    displayedFiles,
+    annotationsByFile,
+    commentsByFile,
+    selectedCommit,
+    unreadDiffPaths,
+  ]);
+
   const branchRangeLabel = formatBranchRangeLabel(
     commitsQuery.data?.baseRef,
     commitsQuery.data?.headRef,
@@ -2884,15 +3065,38 @@ export function SectionDiffView({
               </View>
             ) : null}
 
+            {quietCollapsedCount > 0 ? (
+              <View style={[styles.summaryBox, { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 7 }]}>
+                <Text style={[styles.sourceText, { flex: 1 }]}>
+                  当前改动较大，已默认折叠 {String(quietCollapsedCount)} 个无意见文件以节省主机内存（点击文件名或在左栏选择即可展开）
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.commitNavBtn}
+                  onPress={() => {
+                    setExpandAllQuietFiles(true);
+                  }}
+                >
+                  <Text style={styles.clearFilterLink}>全部展开</Text>
+                </Pressable>
+              </View>
+            ) : null}
+
             {displayedFiles.length === 0 ? (
               <Text style={styles.emptyText}>该子目录在所选范围内暂无代码改动。</Text>
             ) : (
-              displayedFiles.map((file) => (
+              displayedFiles.map((file) => {
+                const fileAnns = annotationsByFile.get(file.path) ?? [];
+                const fileCmts = commentsByFile.get(file.path) ?? [];
+                const hasDiffUpdate = selectedCommit === undefined && unreadDiffPaths.has(file.path);
+                const isQuietFile = fileAnns.length === 0 && fileCmts.length === 0 && !hasDiffUpdate;
+
+                return (
                 <FileCard
                   key={file.path}
                   file={file}
-                  annotations={annotationsByFile.get(file.path) ?? []}
-                  lineComments={commentsByFile.get(file.path) ?? []}
+                  annotations={fileAnns}
+                  lineComments={fileCmts}
                   onlyMatchedAnnotations={selectedCommit !== undefined}
                   sideBySide={sideBySide}
                   showBeside={showBeside}
@@ -2906,8 +3110,11 @@ export function SectionDiffView({
                   newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
                   unreadCommentIds={unreadCommentIds}
                   newAgentReplyCommentIds={newAgentReplyCommentIds}
-                  hasDiffUpdate={selectedCommit === undefined && unreadDiffPaths.has(file.path)}
+                  hasDiffUpdate={hasDiffUpdate}
+                  defaultCollapsed={shouldAutoCollapseQuiet && isQuietFile}
+                  forceExpanded={expandAllQuietFiles || selectedFile === file.path}
                   expandForTarget={pendingScroll?.path === file.path}
+                  onExpandLargeFile={handleExpandLargeFile}
                   onClearDiffUpdate={() => {
                     onClearFileDiffUnread(section.id, file.path);
                   }}
@@ -2935,7 +3142,8 @@ export function SectionDiffView({
                   onDeleteLineCommentReply={onDeleteLineCommentReply}
                   theme={theme}
                 />
-              ))
+                );
+              })
             )}
             </ScrollContainerIdContext>
           </ScrollView>

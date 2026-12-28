@@ -144,6 +144,7 @@ export const aiReviewSectionDiffRpc = defineRpc({
     hideWhitespace,
     commitHash: z.string().min(1).optional(),
     gitOverride: sectionGitTargetSchema.optional(),
+    expandPaths: z.array(z.string().min(1)).optional(),
   }),
   output: z.object({
     resolvedDirectory: z.string(),
