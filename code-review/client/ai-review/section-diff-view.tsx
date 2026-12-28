@@ -207,8 +207,14 @@ function FileStatusBadge({
   status: FileStatus;
   palette: GitHubDiffPalette;
 }): ReactElement {
-  const letter =
-    status === "added" ? "A" : status === "deleted" ? "D" : status === "renamed" ? "R" : "M";
+  const label =
+    status === "added"
+      ? "新增文件"
+      : status === "deleted"
+        ? "删除文件"
+        : status === "renamed"
+          ? "重命名文件"
+          : "修改文件";
   const color =
     status === "added"
       ? palette.addedText
@@ -217,39 +223,18 @@ function FileStatusBadge({
         : status === "renamed"
           ? palette.renamedText
           : palette.modifiedText;
-  const bg =
-    status === "added"
-      ? palette.addedBg
-      : status === "deleted"
-        ? palette.removedBg
-        : (tintOf(processColor(color), 0.14) ?? "transparent");
 
   return (
     <View
+      accessibilityLabel={label}
       style={{
-        width: 15,
-        height: 15,
-        borderRadius: 3,
-        borderWidth: 1,
-        borderColor: tintOf(processColor(color), 0.5) ?? color,
-        backgroundColor: bg,
-        alignItems: "center",
-        justifyContent: "center",
+        width: 8,
+        height: 8,
+        borderRadius: 4,
+        backgroundColor: color,
         flexShrink: 0,
       }}
-    >
-      <Text
-        style={{
-          fontFamily: monospace,
-          fontSize: 10,
-          lineHeight: 12,
-          fontWeight: "700",
-          color,
-        }}
-      >
-        {letter}
-      </Text>
-    </View>
+    />
   );
 }
 
