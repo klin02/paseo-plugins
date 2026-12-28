@@ -6,7 +6,68 @@ import { processColor, StyleSheet } from "react-native";
 import { viewSettings } from "../shared/settings";
 import { FontSizesContext, textPadding } from "./fonts";
 import type { FontSizes } from "./fonts";
+import { schemeOf } from "./syntax";
 import { tintOf } from "./tints";
+
+export interface GitHubDiffPalette {
+  addedBg: string;
+  addedGutterBg: string;
+  addedWordsBg: string;
+  addedText: string;
+  removedBg: string;
+  removedGutterBg: string;
+  removedWordsBg: string;
+  removedText: string;
+  neutralBlock: string;
+  hunkBg: string;
+  hunkText: string;
+  modifiedText: string;
+  renamedText: string;
+  gutterBorder: string;
+}
+
+const hexColorPattern = /^#[0-9a-fA-F]{6}$/u;
+
+export function githubDiffPaletteOf(theme: PluginTheme): GitHubDiffPalette {
+  const isLight =
+    hexColorPattern.test(theme.colors.surface0) && schemeOf(theme.colors.surface0) === "light";
+
+  if (isLight) {
+    return {
+      addedBg: "#e6ffec",
+      addedGutterBg: "#ccffd8",
+      addedWordsBg: "#abf2bc",
+      addedText: "#1a7f37",
+      removedBg: "#ffebe9",
+      removedGutterBg: "#ffd7d5",
+      removedWordsBg: "rgba(255, 129, 130, 0.4)",
+      removedText: "#cf222e",
+      neutralBlock: "#d0d7de",
+      hunkBg: "#ddf4ff",
+      hunkText: "#57606a",
+      modifiedText: "#9a6700",
+      renamedText: "#0969da",
+      gutterBorder: "rgba(31, 35, 40, 0.12)",
+    };
+  }
+
+  return {
+    addedBg: "rgba(46, 160, 67, 0.15)",
+    addedGutterBg: "rgba(46, 160, 67, 0.3)",
+    addedWordsBg: "rgba(46, 160, 67, 0.42)",
+    addedText: "#3fb950",
+    removedBg: "rgba(248, 81, 73, 0.15)",
+    removedGutterBg: "rgba(248, 81, 73, 0.3)",
+    removedWordsBg: "rgba(248, 81, 73, 0.42)",
+    removedText: "#f85149",
+    neutralBlock: "#30363d",
+    hunkBg: "rgba(56, 139, 253, 0.15)",
+    hunkText: "#8b949e",
+    modifiedText: "#d29922",
+    renamedText: "#58a6ff",
+    gutterBorder: "rgba(240, 246, 252, 0.12)",
+  };
+}
 
 declare module "react-native" {
   interface TextStyle {
@@ -31,6 +92,8 @@ export function selectionColorOf(theme: PluginTheme): string | undefined {
 }
 
 function stylesOf(theme: PluginTheme, fonts: FontSizes, tabSize: number) {
+  const gh = githubDiffPaletteOf(theme);
+
   return StyleSheet.create({
     line: { flexDirection: "row" },
     // A line's tint as removed or added, as its own background: a translucent layer under it would
@@ -38,6 +101,67 @@ function stylesOf(theme: PluginTheme, fonts: FontSizes, tabSize: number) {
     context: {},
     removed: { backgroundColor: tintOf(processColor(theme.colors.statusDanger), 0.15) },
     added: { backgroundColor: tintOf(processColor(theme.colors.statusSuccess), 0.15) },
+    // GitHub Primer-matched diff colors (two-tone gutter + line + intraline words + +/- sign).
+    githubContext: {},
+    githubRemoved: { backgroundColor: gh.removedBg },
+    githubAdded: { backgroundColor: gh.addedBg },
+    githubContextWords: {},
+    githubRemovedWords: { backgroundColor: gh.removedWordsBg },
+    githubAddedWords: { backgroundColor: gh.addedWordsBg },
+    githubContextNumber: {
+      width: fonts.number,
+      paddingRight: 8,
+      textAlign: "right",
+      fontFamily: monospace,
+      fontSize: fonts.code,
+      lineHeight: fonts.codeLine,
+      color: theme.colors.foregroundMuted,
+    },
+    githubRemovedNumber: {
+      width: fonts.number,
+      paddingRight: 8,
+      textAlign: "right",
+      fontFamily: monospace,
+      fontSize: fonts.code,
+      lineHeight: fonts.codeLine,
+      color: gh.removedText,
+      backgroundColor: gh.removedGutterBg,
+    },
+    githubAddedNumber: {
+      width: fonts.number,
+      paddingRight: 8,
+      textAlign: "right",
+      fontFamily: monospace,
+      fontSize: fonts.code,
+      lineHeight: fonts.codeLine,
+      color: gh.addedText,
+      backgroundColor: gh.addedGutterBg,
+    },
+    githubNumberEnd: {
+      borderRightWidth: 1,
+      borderRightColor: gh.gutterBorder,
+    },
+    githubSign: {
+      width: 18,
+      textAlign: "center",
+      fontFamily: monospace,
+      fontSize: fonts.code,
+      lineHeight: fonts.codeLine,
+      fontWeight: "600",
+    },
+    githubContextSign: { color: "transparent" },
+    githubRemovedSign: { color: gh.removedText },
+    githubAddedSign: { color: gh.addedText },
+    githubText: {
+      flex: 1,
+      paddingLeft: 4,
+      paddingRight: textPadding,
+      fontFamily: monospace,
+      fontSize: fonts.code,
+      lineHeight: fonts.codeLine,
+      color: theme.colors.foreground,
+      tabSize,
+    },
     // Over the tint, a removed or added line's changed words.
     contextWords: {},
     removedWords: { backgroundColor: tintOf(processColor(theme.colors.statusDanger), 0.3) },

@@ -4,10 +4,12 @@ import type {
   AiReviewDocument,
   AnnotationCategory,
   DiffSource,
+  FileStatus,
   GitRepoTargetInput,
   LineComment,
   ReviewAnnotation,
   ReviewSection,
+  SectionFileDiff,
   ThreadReply,
 } from "../../shared/ai-review";
 import type { diffRpc } from "../../shared/diff";
@@ -1657,4 +1659,194 @@ export function parseManualGitTargetInput(raw: string): GitRepoTargetInput | nul
     ...(branch !== undefined ? { branch } : {}),
     ...(baseBranch !== undefined ? { baseBranch } : {}),
   };
+}
+
+// Strict ASCII / code-unit path order matching `git diff` and GitHub PR "Files changed".
+export function compareGitHubDiffPath(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export type FileTreeNode<T extends { path: string }> =
+  | {
+      kind: "dir";
+      key: string;
+      name: string;
+      children: FileTreeNode<T>[];
+      fileCount: number;
+    }
+  | {
+      kind: "file";
+      key: string;
+      name: string;
+      file: T;
+    };
+
+function compareTreeName(a: string, b: string): number {
+  const lowerA = a.toLowerCase();
+  const lowerB = b.toLowerCase();
+
+  if (lowerA !== lowerB) {
+    return lowerA < lowerB ? -1 : 1;
+  }
+
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// Builds a GitHub PR-style directory tree: folders before files at every level, alphabetical
+// within each group, and single-child folder chains compacted (e.g. `src/main/scala/utility`).
+export function buildGitHubFileTree<T extends { path: string }>(
+  files: readonly T[],
+): FileTreeNode<T>[] {
+  interface MutableDir {
+    key: string;
+    name: string;
+    dirs: Map<string, MutableDir>;
+    files: { key: string; name: string; file: T }[];
+  }
+
+  const root: MutableDir = { key: "", name: "", dirs: new Map(), files: [] };
+
+  for (const file of files) {
+    const normalized = file.path.replaceAll("\\", "/").replace(/^\/+/u, "");
+    const parts = normalized.split("/").filter((part) => part.length > 0);
+
+    if (parts.length === 0) {
+      continue;
+    }
+
+    let cursor = root;
+
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i] ?? "";
+      let child = cursor.dirs.get(seg);
+
+      if (child === undefined) {
+        child = {
+          key: cursor.key.length > 0 ? `${cursor.key}/${seg}` : seg,
+          name: seg,
+          dirs: new Map(),
+          files: [],
+        };
+        cursor.dirs.set(seg, child);
+      }
+
+      cursor = child;
+    }
+
+    const leafName = parts.at(-1) ?? file.path;
+
+    cursor.files.push({ key: file.path, name: leafName, file });
+  }
+
+  function finalize(dir: MutableDir): FileTreeNode<T>[] {
+    const dirNodes: FileTreeNode<T>[] = [...dir.dirs.values()]
+      .toSorted((a, b) => compareTreeName(a.name, b.name))
+      .map((sub) => {
+        let current = sub;
+        let compactedName = sub.name;
+
+        while (current.dirs.size === 1 && current.files.length === 0) {
+          const onlyChild = [...current.dirs.values()][0];
+
+          if (onlyChild === undefined) {
+            break;
+          }
+
+          compactedName = `${compactedName}/${onlyChild.name}`;
+          current = onlyChild;
+        }
+
+        const children = finalize(current);
+        const fileCount = children.reduce(
+          (acc, child) => acc + (child.kind === "dir" ? child.fileCount : 1),
+          0,
+        );
+
+        return {
+          kind: "dir" as const,
+          key: current.key,
+          name: compactedName,
+          children,
+          fileCount,
+        };
+      });
+
+    const fileNodes: FileTreeNode<T>[] = dir.files
+      .toSorted((a, b) => compareTreeName(a.name, b.name))
+      .map(({ key, name, file }) => ({
+        kind: "file" as const,
+        key,
+        name,
+        file,
+      }));
+
+    return [...dirNodes, ...fileNodes];
+  }
+
+  return finalize(root);
+}
+
+export type DiffstatBlock = "added" | "removed" | "neutral";
+
+// GitHub-style 5-block diffstat bar showing proportional additions (green) and deletions (red).
+export function diffstatBlocksOf(
+  added: number,
+  removed: number,
+  slots = 5,
+): readonly DiffstatBlock[] {
+  const safeAdded = Math.max(0, Math.floor(added));
+  const safeRemoved = Math.max(0, Math.floor(removed));
+  const total = safeAdded + safeRemoved;
+
+  if (total === 0) {
+    return Array.from({ length: slots }, () => "neutral");
+  }
+
+  if (total <= slots) {
+    return [
+      ...Array.from({ length: safeAdded }, (): DiffstatBlock => "added"),
+      ...Array.from({ length: safeRemoved }, (): DiffstatBlock => "removed"),
+      ...Array.from({ length: slots - total }, (): DiffstatBlock => "neutral"),
+    ];
+  }
+
+  if (safeAdded === 0) {
+    return Array.from({ length: slots }, () => "removed");
+  }
+
+  if (safeRemoved === 0) {
+    return Array.from({ length: slots }, () => "added");
+  }
+
+  const green = Math.max(1, Math.min(slots - 1, Math.round((safeAdded / total) * slots)));
+  const red = slots - green;
+
+  return [
+    ...Array.from({ length: green }, (): DiffstatBlock => "added"),
+    ...Array.from({ length: red }, (): DiffstatBlock => "removed"),
+  ];
+}
+
+export function inferFileStatus(file: SectionFileDiff): FileStatus {
+  if ("error" in file) {
+    return "modified";
+  }
+
+  if (file.fileStatus !== undefined) {
+    return file.fileStatus;
+  }
+
+  if (file.renamedFrom !== undefined || file.kind === "renamed") {
+    return "renamed";
+  }
+
+  if (file.added > 0 && file.removed === 0 && file.hunks.length > 0 && file.hunks[0]?.oldStart === 0) {
+    return "added";
+  }
+
+  if (file.removed > 0 && file.added === 0 && file.hunks.length > 0 && file.hunks[0]?.newStart === 0) {
+    return "deleted";
+  }
+
+  return "modified";
 }

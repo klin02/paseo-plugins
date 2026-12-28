@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 
 import type {
+  FileStatus,
   GitRepoTargetInput,
   ReviewSection,
   SectionCommit,
@@ -29,6 +30,11 @@ import { versionOf } from "./version";
 
 function normalizeRelPath(path: string): string {
   return path.replaceAll("\\", "/").replace(/^\.\//u, "");
+}
+
+// Strict ASCII / code-unit path order matching `git diff` and GitHub PR "Files changed".
+function compareGitHubDiffPath(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function resolveSectionDirectory(workspaceDirectory: string, sectionDirectory: string): string {
@@ -60,8 +66,25 @@ async function resolveCommitParent(directory: string, commit: string): Promise<s
 
 interface ListedPath {
   path: string;
+  fileStatus?: FileStatus | undefined;
   renamedFrom?: string | undefined;
   untracked?: boolean | undefined;
+}
+
+function fileStatusFromCode(code: string): FileStatus {
+  if (code.startsWith("A")) {
+    return "added";
+  }
+
+  if (code.startsWith("D")) {
+    return "deleted";
+  }
+
+  if (code.startsWith("R") || code.startsWith("C")) {
+    return "renamed";
+  }
+
+  return "modified";
 }
 
 function parseNameStatusZ(output: Buffer): ListedPath[] {
@@ -82,6 +105,7 @@ function parseNameStatusZ(output: Buffer): ListedPath[] {
       if (oldPath !== undefined && newPath !== undefined) {
         files.push({
           path: normalizeRelPath(newPath),
+          fileStatus: "renamed",
           renamedFrom: normalizeRelPath(oldPath),
         });
       }
@@ -91,7 +115,10 @@ function parseNameStatusZ(output: Buffer): ListedPath[] {
       const filePath = tokens[i + 1];
 
       if (filePath !== undefined && filePath.length > 0) {
-        files.push({ path: normalizeRelPath(filePath) });
+        files.push({
+          path: normalizeRelPath(filePath),
+          fileStatus: fileStatusFromCode(status),
+        });
       }
 
       i += 1;
@@ -153,17 +180,227 @@ async function readSingleGitDiff(
   }
 
   const diff = await git(directory, "diff", [...baseArgs, ...ws], [entry.path]);
+  const parsed = diffOf(makeChanges(diff, entry.path, undefined, false));
 
-  return diffOf(makeChanges(diff, entry.path, undefined, false));
+  if (
+    hideWhitespace === true &&
+    diff.length === 0 &&
+    entry.fileStatus === "modified" &&
+    parsed.kind === "unchanged"
+  ) {
+    return { ...parsed, kind: "whitespace" };
+  }
+
+  return parsed;
 }
 
 interface ParsedPatchFile {
   path: string;
+  fileStatus: FileStatus;
   diff: UnhighlightedDiff;
 }
 
 const standardHunkHeader =
   /^@@ -(?<oldStart>\d+)(?:,(?<oldCount>\d+))? \+(?<newStart>\d+)(?:,(?<newCount>\d+))? @@/u;
+
+function stripAllSpaces(text: string): string {
+  return text.replace(/\s+/gu, "");
+}
+
+// Filters whitespace-only removed/added pairs inside a raw unified patch (matching GitHub ?w=1)
+// and re-narrows hunks to 3 lines of context.
+function stripWhitespaceOnlyPatchHunks(
+  hunks: UnhighlightedDiff["hunks"],
+): UnhighlightedDiff["hunks"] {
+  const contextLines = 3;
+  const narrowed: UnhighlightedDiff["hunks"] = [];
+
+  for (const hunk of hunks) {
+    const rewritten: UnhighlightedDiff["hunks"][number]["lines"] = [];
+    let i = 0;
+
+    while (i < hunk.lines.length) {
+      const cur = hunk.lines[i];
+
+      if (cur === undefined || cur.kind === "context") {
+        if (cur !== undefined) {
+          rewritten.push(cur);
+        }
+
+        i += 1;
+        continue;
+      }
+
+      const removedRun: typeof hunk.lines = [];
+      const addedRun: typeof hunk.lines = [];
+
+      while (i < hunk.lines.length && hunk.lines[i]?.kind === "removed") {
+        const line = hunk.lines[i];
+
+        if (line !== undefined) {
+          removedRun.push(line);
+        }
+
+        i += 1;
+      }
+
+      while (i < hunk.lines.length && hunk.lines[i]?.kind === "added") {
+        const line = hunk.lines[i];
+
+        if (line !== undefined) {
+          addedRun.push(line);
+        }
+
+        i += 1;
+      }
+
+      if (removedRun.length === 0 || addedRun.length === 0) {
+        rewritten.push(...removedRun, ...addedRun);
+        continue;
+      }
+
+      // Match removed/added lines in order when their non-whitespace content is identical.
+      let rIdx = 0;
+      let aIdx = 0;
+
+      while (rIdx < removedRun.length || aIdx < addedRun.length) {
+        if (rIdx >= removedRun.length) {
+          rewritten.push(...addedRun.slice(aIdx));
+          break;
+        }
+
+        if (aIdx >= addedRun.length) {
+          rewritten.push(...removedRun.slice(rIdx));
+          break;
+        }
+
+        const rLine = removedRun[rIdx];
+        const aLine = addedRun[aIdx];
+
+        if (rLine === undefined || aLine === undefined) {
+          break;
+        }
+
+        const rKey = stripAllSpaces(rLine.text);
+        const aKey = stripAllSpaces(aLine.text);
+
+        if (rKey === aKey) {
+          rewritten.push({ kind: "context", text: aLine.text, newline: aLine.newline });
+          rIdx += 1;
+          aIdx += 1;
+          continue;
+        }
+
+        // Look ahead slightly to align when extra lines were inserted/removed around a whitespace-only line.
+        let matchedAdded = -1;
+
+        for (let k = aIdx + 1; k < addedRun.length; k += 1) {
+          const cand = addedRun[k];
+
+          if (cand !== undefined && stripAllSpaces(cand.text) === rKey) {
+            matchedAdded = k;
+            break;
+          }
+        }
+
+        let matchedRemoved = -1;
+
+        for (let k = rIdx + 1; k < removedRun.length; k += 1) {
+          const cand = removedRun[k];
+
+          if (cand !== undefined && stripAllSpaces(cand.text) === aKey) {
+            matchedRemoved = k;
+            break;
+          }
+        }
+
+        if (
+          matchedAdded !== -1 &&
+          (matchedRemoved === -1 || matchedAdded - aIdx <= matchedRemoved - rIdx)
+        ) {
+          rewritten.push(...addedRun.slice(aIdx, matchedAdded));
+          const paired = addedRun[matchedAdded];
+
+          if (paired !== undefined) {
+            rewritten.push({ kind: "context", text: paired.text, newline: paired.newline });
+          }
+
+          rIdx += 1;
+          aIdx = matchedAdded + 1;
+        } else if (matchedRemoved !== -1) {
+          rewritten.push(...removedRun.slice(rIdx, matchedRemoved));
+          rewritten.push({ kind: "context", text: aLine.text, newline: aLine.newline });
+          rIdx = matchedRemoved + 1;
+          aIdx += 1;
+        } else {
+          rewritten.push(rLine, aLine);
+          rIdx += 1;
+          aIdx += 1;
+        }
+      }
+    }
+
+    // Re-slice rewritten lines into 3-line-context hunks, dropping hunks with no non-ws changes.
+    const ranges: [number, number][] = [];
+
+    for (let idx = 0; idx < rewritten.length; idx += 1) {
+      if (rewritten[idx]?.kind !== "context") {
+        const last = ranges.at(-1);
+
+        if (last !== undefined && idx - last[1] - 1 <= 2 * contextLines) {
+          last[1] = idx;
+        } else {
+          ranges.push([idx, idx]);
+        }
+      }
+    }
+
+    let oldLine = hunk.oldStart;
+    let newLine = hunk.newStart;
+    let cursor = 0;
+
+    for (const [first, last] of ranges) {
+      const start = Math.max(0, first - contextLines);
+      const end = Math.min(rewritten.length, last + contextLines + 1);
+
+      for (let k = cursor; k < start; k += 1) {
+        const line = rewritten[k];
+
+        if (line !== undefined) {
+          if (line.kind !== "added") {
+            oldLine += 1;
+          }
+
+          if (line.kind !== "removed") {
+            newLine += 1;
+          }
+        }
+      }
+
+      const slice = rewritten.slice(start, end);
+
+      narrowed.push({
+        oldStart: oldLine,
+        newStart: newLine,
+        lines: slice,
+      });
+
+      for (const line of slice) {
+        if (line.kind !== "added") {
+          oldLine += 1;
+        }
+
+        if (line.kind !== "removed") {
+          newLine += 1;
+        }
+      }
+
+      cursor = end;
+    }
+  }
+
+  return narrowed;
+}
 
 function stripGitPrefix(raw: string): string {
   const cleaned = raw.trim().replace(/^"(.*)"$/u, "$1");
@@ -175,7 +412,10 @@ function stripGitPrefix(raw: string): string {
   return normalizeRelPath(cleaned);
 }
 
-export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
+export function parseRawUnifiedPatch(
+  patchText: string,
+  hideWhitespace?: boolean | undefined,
+): ParsedPatchFile[] {
   const rawLines = patchText.replaceAll("\r\n", "\n").split("\n");
   const blocks: string[][] = [];
   let current: string[] = [];
@@ -207,9 +447,11 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
     let renamedFrom: string | undefined;
     let oldMode: string | undefined;
     let newMode: string | undefined;
+    let isNewFile = false;
+    let isDeletedFile = false;
     let isBinary = false;
 
-    const hunks: UnhighlightedDiff["hunks"] = [];
+    const rawHunks: UnhighlightedDiff["hunks"] = [];
     let currentHunk: UnhighlightedDiff["hunks"][number] | undefined;
 
     for (let i = 0; i < block.length; i += 1) {
@@ -224,18 +466,26 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
           oldMode = line.slice("old mode ".length).trim();
         } else if (line.startsWith("new mode ")) {
           newMode = line.slice("new mode ".length).trim();
+        } else if (line.startsWith("new file mode ")) {
+          isNewFile = true;
+        } else if (line.startsWith("deleted file mode ")) {
+          isDeletedFile = true;
         } else if (line.startsWith("Binary files ")) {
           isBinary = true;
         } else if (line.startsWith("--- ")) {
           const parsed = line.slice(4).trim();
 
-          if (parsed !== "/dev/null") {
+          if (parsed === "/dev/null") {
+            isNewFile = true;
+          } else {
             oldPath = stripGitPrefix(parsed);
           }
         } else if (line.startsWith("+++ ")) {
           const parsed = line.slice(4).trim();
 
-          if (parsed !== "/dev/null") {
+          if (parsed === "/dev/null") {
+            isDeletedFile = true;
+          } else {
             newPath = stripGitPrefix(parsed);
           }
         }
@@ -249,7 +499,7 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
           newStart: Number(headerMatch.groups["newStart"] ?? "1"),
           lines: [],
         };
-        hunks.push(currentHunk);
+        rawHunks.push(currentHunk);
         continue;
       }
 
@@ -281,9 +531,22 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
       continue;
     }
 
+    const hadTextChanges = rawHunks.some((h) => h.lines.some((l) => l.kind !== "context"));
+    const hunks =
+      hideWhitespace === true && !isNewFile && !isDeletedFile
+        ? stripWhitespaceOnlyPatchHunks(rawHunks)
+        : rawHunks;
     const allLines = hunks.flatMap((h) => h.lines);
     const added = allLines.filter((l) => l.kind === "added").length;
     const removed = allLines.filter((l) => l.kind === "removed").length;
+    const fileStatus: FileStatus =
+      renamedFrom !== undefined
+        ? "renamed"
+        : isNewFile
+          ? "added"
+          : isDeletedFile
+            ? "deleted"
+            : "modified";
 
     // Pad contents arrays so syntax highlighter indices align with 1-based hunk line numbers.
     const oldLines: string[] = [];
@@ -314,11 +577,24 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
       }
     }
 
+    const kind: UnhighlightedDiff["kind"] = isBinary
+      ? "binary"
+      : hunks.length > 0
+        ? "text"
+        : hideWhitespace === true && hadTextChanges
+          ? "whitespace"
+          : renamedFrom !== undefined
+            ? "renamed"
+            : "unchanged";
+
     results.push({
       path: filePath,
+      fileStatus,
       diff: {
-        version: versionOf(block.join("\n")),
-        kind: isBinary ? "binary" : hunks.length > 0 ? "text" : "unchanged",
+        version: versionOf(
+          hideWhitespace === true ? `w=1\n${block.join("\n")}` : block.join("\n"),
+        ),
+        kind,
         ...(renamedFrom !== undefined ? { renamedFrom } : {}),
         ...(oldMode !== undefined && newMode !== undefined
           ? { mode: { old: oldMode, new: newMode } }
@@ -331,7 +607,7 @@ export function parseRawUnifiedPatch(patchText: string): ParsedPatchFile[] {
     });
   }
 
-  return results;
+  return results.toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
 }
 
 async function listGitFilesForSection(
@@ -350,7 +626,7 @@ async function listGitFilesForSection(
       const trackedSet = new Set(tracked.map((item) => item.path));
       const extra: ListedPath[] = untracked
         .filter((item) => !trackedSet.has(item))
-        .map((path) => ({ path, untracked: true }));
+        .map((path) => ({ path, fileStatus: "added" as const, untracked: true }));
 
       return { baseArgs, entries: [...tracked, ...extra] };
     }
@@ -373,7 +649,7 @@ async function listGitFilesForSection(
       const trackedSet = new Set(tracked.map((item) => item.path));
       const extra: ListedPath[] = untracked
         .filter((item) => !trackedSet.has(item))
-        .map((path) => ({ path, untracked: true }));
+        .map((path) => ({ path, fileStatus: "added" as const, untracked: true }));
 
       return { baseArgs, entries: [...tracked, ...extra] };
     }
@@ -437,15 +713,15 @@ export async function readAiReviewSectionDiff({
       : undefined;
 
   if (!isSingleCommit && section.source.kind === "patch") {
-    const parsed = parseRawUnifiedPatch(section.source.patch).filter(
+    const parsed = parseRawUnifiedPatch(section.source.patch, hideWhitespace).filter(
       (item) => filterSet === undefined || filterSet.has(item.path),
     );
     const files: SectionFileDiff[] = await highlightedTogether((highlight) =>
-      parsed.map(async ({ path, diff }) => {
+      parsed.map(async ({ path, fileStatus, diff }) => {
         const prepared = expandedSet.has(path) ? diff : collapsed(diff, false);
         const shown = await highlight(prepared, path, false);
 
-        return { ...shown, path };
+        return { ...shown, path, fileStatus };
       }),
     );
 
@@ -493,15 +769,17 @@ export async function readAiReviewSectionDiff({
       }
     }
 
+    const sortedFiltered = filtered.toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
+
     const [generated, rawResults] = await Promise.all([
-      filtered.length > 0
+      sortedFiltered.length > 0
         ? generatedPaths(
             resolvedDirectory,
-            filtered.map((entry) => entry.path),
+            sortedFiltered.map((entry) => entry.path),
           ).catch(() => new Set<string>())
         : Promise.resolve(new Set<string>()),
       Promise.all(
-        filtered.map(async (entry) => {
+        sortedFiltered.map(async (entry) => {
           try {
             const read = await readSingleGitDiff(
               resolvedDirectory,
@@ -510,7 +788,7 @@ export async function readAiReviewSectionDiff({
               hideWhitespace,
             );
 
-            return { path: entry.path, read };
+            return { path: entry.path, fileStatus: entry.fileStatus, read };
           } catch (error) {
             return {
               path: entry.path,
@@ -532,7 +810,11 @@ export async function readAiReviewSectionDiff({
           : collapsed(item.read, generated.has(item.path));
         const shown = await highlight(prepared, item.path, false);
 
-        return { ...shown, path: item.path };
+        return {
+          ...shown,
+          path: item.path,
+          ...(item.fileStatus !== undefined ? { fileStatus: item.fileStatus } : {}),
+        };
       }),
     );
 
@@ -833,6 +1115,7 @@ export async function listAiReviewSectionCommits({
   workspaceDirectory,
   section,
   gitOverride,
+  hideWhitespace,
 }: RpcInput<typeof aiReviewSectionCommitsRpc>): Promise<
   RpcOutput<typeof aiReviewSectionCommitsRpc>
 > {
@@ -999,11 +1282,12 @@ export async function listAiReviewSectionCommits({
           ? ["-n", "1", logFormat, gitHeadRef]
           : ["--reverse", "--no-merges", "--max-count=20", logFormat, gitHeadRef];
 
+    const wsNumstat = hideWhitespace === true ? ignoringWhitespace : [];
     const [out, numstatOut, countOut] = await Promise.all([
       git(repoDir, "log", logArgs),
       resolvedBase !== undefined
-        ? git(repoDir, "diff", ["--numstat", `${resolvedBase}...${gitHeadRef}`]).catch(() =>
-            Buffer.alloc(0),
+        ? git(repoDir, "diff", ["--numstat", ...wsNumstat, `${resolvedBase}...${gitHeadRef}`]).catch(
+            () => Buffer.alloc(0),
           )
         : Promise.resolve(Buffer.alloc(0)),
       resolvedBase !== undefined

@@ -114,8 +114,12 @@ export const aiReviewDocumentSchema = z.object({
 
 export type AiReviewDocument = z.infer<typeof aiReviewDocumentSchema>;
 
+export const fileStatusSchema = z.enum(["added", "modified", "deleted", "renamed"]);
+
+export type FileStatus = z.infer<typeof fileStatusSchema>;
+
 export const sectionFileDiffSchema = z.union([
-  diff.extend({ path: z.string() }),
+  diff.extend({ path: z.string(), fileStatus: fileStatusSchema.optional() }),
   z.object({ path: z.string(), error: z.string() }),
 ]);
 
@@ -177,6 +181,7 @@ export const aiReviewSectionCommitsRpc = defineRpc({
     workspaceDirectory: z.string().min(1),
     section: reviewSectionSchema,
     gitOverride: sectionGitTargetSchema.optional(),
+    hideWhitespace,
   }),
   output: z.object({
     resolvedDirectory: z.string(),

@@ -8,6 +8,7 @@ import {
   defaultDiffModeOf,
   defaultExplanationPlacementOf,
   enterBehaviorOf,
+  ignoreWhitespaceOf,
   layoutSettings,
   verificationDelegationOf,
   viewSettings,
@@ -69,7 +70,7 @@ export function ChangesPanel({
               <AiReviewPanel
                 workspaceId={workspaceId}
                 workspaceDirectory={directory}
-                hideWhitespace={view.hideWhitespace}
+                hideWhitespace={ignoreWhitespaceOf(view)}
                 defaultDiffMode={defaultDiffModeOf(view)}
                 defaultExplanationPlacement={defaultExplanationPlacementOf(view)}
                 busySendBehavior={busySendBehaviorOf(view)}

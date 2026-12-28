@@ -18,6 +18,7 @@ import {
   aiReviewSectionCommitsRpc,
   aiReviewSectionDiffRpc,
   type AiReviewDocument,
+  type FileStatus,
   type LineComment,
   type ReviewAnnotation,
   type ReviewSection,
@@ -29,7 +30,12 @@ import type { diffRpc } from "../../shared/diff";
 import type { TextRange } from "../changed-text";
 import { pairingOf } from "../changed-words";
 import { DiffLine } from "../diff-line";
-import { monospace, useStyles } from "../diff-styles";
+import {
+  githubDiffPaletteOf,
+  monospace,
+  useStyles,
+  type GitHubDiffPalette,
+} from "../diff-styles";
 import type { FoundRange } from "../find";
 import { FontSizesContext } from "../fonts";
 import { lineKey, numberLines } from "../lines";
@@ -54,9 +60,13 @@ import {
   ScrollContainerIdContext,
 } from "./annotation-card";
 import {
+  buildGitHubFileTree,
   categoryMeta,
+  compareGitHubDiffPath,
+  diffstatBlocksOf,
   formatBranchRangeLabel,
   formatLineRange,
+  inferFileStatus,
   isAnnotationAwaitingReply,
   isLineCommentAwaitingReply,
   isLineInAnnotation,
@@ -65,6 +75,7 @@ import {
   parseManualGitTargetInput,
   sectionGuideItemsOf,
   sourceBadgeLabel,
+  type FileTreeNode,
   type SectionGuideItem,
 } from "./review-helpers";
 
@@ -186,6 +197,92 @@ function defaultSideAndLine(
   return undefined;
 }
 
+function FileStatusBadge({
+  status,
+  palette,
+}: {
+  status: FileStatus;
+  palette: GitHubDiffPalette;
+}): ReactElement {
+  const letter =
+    status === "added" ? "A" : status === "deleted" ? "D" : status === "renamed" ? "R" : "M";
+  const color =
+    status === "added"
+      ? palette.addedText
+      : status === "deleted"
+        ? palette.removedText
+        : status === "renamed"
+          ? palette.renamedText
+          : palette.modifiedText;
+  const bg =
+    status === "added"
+      ? palette.addedBg
+      : status === "deleted"
+        ? palette.removedBg
+        : (tintOf(processColor(color), 0.14) ?? "transparent");
+
+  return (
+    <View
+      style={{
+        width: 15,
+        height: 15,
+        borderRadius: 3,
+        borderWidth: 1,
+        borderColor: tintOf(processColor(color), 0.5) ?? color,
+        backgroundColor: bg,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        style={{
+          fontFamily: monospace,
+          fontSize: 10,
+          lineHeight: 12,
+          fontWeight: "700",
+          color,
+        }}
+      >
+        {letter}
+      </Text>
+    </View>
+  );
+}
+
+function DiffstatBar({
+  added,
+  removed,
+  palette,
+}: {
+  added: number;
+  removed: number;
+  palette: GitHubDiffPalette;
+}): ReactElement {
+  const blocks = diffstatBlocksOf(added, removed, 5);
+
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+      {blocks.map((block, idx) => (
+        <View
+          key={idx}
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 1.5,
+            backgroundColor:
+              block === "added"
+                ? palette.addedText
+                : block === "removed"
+                  ? palette.removedText
+                  : palette.neutralBlock,
+          }}
+        />
+      ))}
+    </View>
+  );
+}
+
 function HunkBlock({
   path,
   hunk,
@@ -273,6 +370,7 @@ function HunkBlock({
   theme: PluginTheme;
 }): ReactElement {
   const diffStyles = useStyles(theme);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const fonts = useContext(FontSizesContext);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
@@ -300,14 +398,14 @@ function HunkBlock({
         hunkHeader: {
           paddingHorizontal: 12,
           paddingVertical: 4,
-          backgroundColor: tintOf(processColor(theme.colors.accent), 0.08) ?? theme.colors.surface1,
+          backgroundColor: gh.hunkBg,
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
         },
         hunkHeaderText: {
           fontFamily: monospace,
           fontSize: fonts.small,
-          color: theme.colors.foregroundMuted,
+          color: gh.hunkText,
         },
         pairedBody: {
           flexDirection: "row",
@@ -354,7 +452,7 @@ function HunkBlock({
           backgroundColor: theme.colors.surface0,
         },
       }),
-    [theme, fonts, rightRailWidth],
+    [theme, gh, fonts, rightRailWidth],
   );
 
   function lineHighlightStyle(line: NumberedLine, preferredSide?: "new" | "old") {
@@ -587,6 +685,7 @@ function HunkBlock({
                             : undefined
                         }
                         styles={diffStyles}
+                        githubStyle
                       />
                     )}
                   </View>
@@ -680,6 +779,7 @@ function HunkBlock({
                     : undefined
                 }
                 styles={diffStyles}
+                githubStyle
               />
             </View>,
             ...(composerNode !== null ? [<View key={`${lKey}:cmp`}>{composerNode}</View>] : []),
@@ -869,9 +969,11 @@ function FileCard({
   theme: PluginTheme;
 }): ReactElement {
   const fonts = useContext(FontSizesContext);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const scrollContainerId = useContext(ScrollContainerIdContext);
   const fileAnchorId = useId();
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const fileStatus = useMemo(() => inferFileStatus(file), [file]);
 
   useVisibleDwell(fileAnchorId, scrollContainerId, hasDiffUpdate, onClearDiffUpdate, 1200);
 
@@ -960,13 +1062,25 @@ function FileCard({
           color: theme.colors.foreground,
           flexShrink: 1,
         },
-        renamedText: {
-          fontSize: fonts.small,
-          color: theme.colors.foregroundMuted,
-        },
         spacer: { flex: 1 },
-        statAdded: { fontFamily: monospace, fontSize: fonts.small, color: theme.colors.statusSuccess },
-        statRemoved: { fontFamily: monospace, fontSize: fonts.small, color: theme.colors.statusDanger },
+        statRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          flexShrink: 0,
+        },
+        statAdded: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: gh.addedText,
+        },
+        statRemoved: {
+          fontFamily: monospace,
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: gh.removedText,
+        },
         annPill: {
           flexDirection: "row",
           alignItems: "center",
@@ -1062,7 +1176,7 @@ function FileCard({
           color: theme.colors.statusDanger,
         },
       }),
-    [theme, fonts, collapsed],
+    [theme, gh, fonts, collapsed],
   );
 
   return (
@@ -1089,13 +1203,12 @@ function FileCard({
           size={15}
           color={theme.colors.foregroundMuted}
         />
-        <Icon name="FileText" size={14} color={theme.colors.foregroundMuted} />
+        <FileStatusBadge status={fileStatus} palette={gh} />
         <Text style={styles.pathText} numberOfLines={1}>
-          {file.path}
+          {!isError && file.renamedFrom !== undefined
+            ? `${file.renamedFrom} → ${file.path}`
+            : file.path}
         </Text>
-        {!isError && file.renamedFrom !== undefined ? (
-          <Text style={styles.renamedText}>← {file.renamedFrom}</Text>
-        ) : null}
         <View style={styles.spacer} />
         {hasDiffUpdate ? (
           <Pressable
@@ -1112,12 +1225,13 @@ function FileCard({
           </View>
         ) : null}
         {!isError ? (
-          <>
+          <View style={styles.statRow}>
             {file.added > 0 ? <Text style={styles.statAdded}>+{String(file.added)}</Text> : null}
             {file.removed > 0 ? (
               <Text style={styles.statRemoved}>-{String(file.removed)}</Text>
             ) : null}
-          </>
+            <DiffstatBar added={file.added} removed={file.removed} palette={gh} />
+          </View>
         ) : null}
         {visibleAnnotations.length > 0 ? (
           <View style={styles.annPill}>
@@ -1192,13 +1306,15 @@ function FileCard({
             </View>
           ) : file.hunks.length === 0 ? (
             <Text style={styles.notice}>
-              {file.kind === "binary"
-                ? "二进制文件改动"
-                : file.kind === "renamed"
-                  ? "仅文件重命名（内容无变化）"
-                  : file.kind === "mode"
-                    ? `文件权限变更 (${file.mode?.old ?? ""} → ${file.mode?.new ?? ""})`
-                    : "该文件当前无文本行改动"}
+              {file.kind === "whitespace"
+                ? "仅空格/缩进改动（已按 ?w=1 忽略）"
+                : file.kind === "binary"
+                  ? "二进制文件改动"
+                  : file.kind === "renamed"
+                    ? "仅文件重命名（内容无变化）"
+                    : file.kind === "mode"
+                      ? `文件权限变更 (${file.mode?.old ?? ""} → ${file.mode?.new ?? ""})`
+                      : "该文件当前无文本行改动"}
             </Text>
           ) : (
             file.hunks.map((hunk, hunkIndex) => {
@@ -1388,12 +1504,15 @@ export function SectionDiffView({
   theme,
 }: SectionDiffViewProps): ReactElement {
   const fonts = useContext(FontSizesContext);
+  const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const { onActivateReply } = useContext(ActiveReplyContext);
   const mainScrollId = useId();
   const readSectionDiff = useRpc(aiReviewSectionDiffRpc);
   const readSectionCommits = useRpc(aiReviewSectionCommitsRpc);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [filesPaneOpen, setFilesPaneOpen] = useState(true);
+  const [fileListMode, setFileListMode] = useState<"tree" | "flat">("tree");
+  const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [guidePaneOpen, setGuidePaneOpen] = useState(true);
   const [commitsOpen, setCommitsOpen] = useState(false);
   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null);
@@ -1420,6 +1539,7 @@ export function SectionDiffView({
     setSelectedCommitHash(null);
     setExpandedLargePaths([]);
     setExpandAllQuietFiles(false);
+    setCollapsedDirs(new Set());
     setEditingGitBinding(false);
     fileOffsetsRef.current.clear();
     anchorOffsetsRef.current.clear();
@@ -1450,11 +1570,13 @@ export function SectionDiffView({
       gitOverride?.worktree ?? "",
       gitOverride?.branch ?? "",
       gitOverride?.baseBranch ?? "",
+      hideWhitespace,
     ],
     queryFn: () =>
       readSectionCommits({
         workspaceDirectory,
         section,
+        hideWhitespace,
         ...(gitOverride !== undefined ? { gitOverride } : {}),
       }),
     gcTime: 60_000,
@@ -1804,8 +1926,24 @@ export function SectionDiffView({
       }
     }
 
-    return [...raw, ...extra];
+    return [...raw, ...extra].toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
   }, [diffQuery.data?.files, annotationsByFile, selectedCommit]);
+
+  const fileTree = useMemo(() => buildGitHubFileTree(allFiles), [allFiles]);
+
+  const toggleDirCollapsed = useCallback((dirKey: string) => {
+    setCollapsedDirs((curr) => {
+      const next = new Set(curr);
+
+      if (next.has(dirKey)) {
+        next.delete(dirKey);
+      } else {
+        next.add(dirKey);
+      }
+
+      return next;
+    });
+  }, []);
 
   // When a commit filter is active, determine which AI explanations & comments actually overlap
   // that commit's diff hunks so sidebar counts, guide items, and FileCard stay in lockstep.
@@ -2045,6 +2183,38 @@ export function SectionDiffView({
         fileRowActive: {
           backgroundColor: tintOf(processColor(theme.colors.accent), 0.14) ?? theme.colors.surface1,
         },
+        treeDirRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingRight: 10,
+          paddingVertical: 5,
+          borderBottomWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.border), 0.28) ?? theme.colors.border,
+          backgroundColor: tintOf(processColor(theme.colors.surface1), 0.45) ?? theme.colors.surface0,
+        },
+        treeDirName: {
+          fontSize: fonts.small,
+          fontWeight: "600",
+          color: theme.colors.foregroundMuted,
+          flex: 1,
+          minWidth: 0,
+        },
+        treeFileRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingRight: 10,
+          paddingVertical: 6,
+          borderBottomWidth: 1,
+          borderColor: tintOf(processColor(theme.colors.border), 0.35) ?? theme.colors.border,
+        },
+        sidebarHeaderActions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexShrink: 0,
+        },
         fileName: {
           fontSize: fonts.text,
           color: theme.colors.foreground,
@@ -2147,13 +2317,13 @@ export function SectionDiffView({
           fontFamily: monospace,
           fontSize: fonts.small,
           fontWeight: "700",
-          color: theme.colors.statusSuccess,
+          color: gh.addedText,
         },
         scaleRemoved: {
           fontFamily: monospace,
           fontSize: fonts.small,
           fontWeight: "700",
-          color: theme.colors.statusDanger,
+          color: gh.removedText,
         },
         sourceText: {
           fontSize: fonts.small,
@@ -2331,7 +2501,7 @@ export function SectionDiffView({
           backgroundColor: theme.colors.surface0,
         },
       }),
-    [theme, fonts],
+    [theme, gh, fonts],
   );
 
   function fileHasAwaitingReply(path: string): boolean {
@@ -2471,14 +2641,31 @@ export function SectionDiffView({
                       : `文件导览 (${String(allFiles.length)})`}
                   </Text>
                 </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    setSidebarOpen(false);
-                  }}
-                >
-                  <Icon name="PanelLeft" size={14} color={theme.colors.foregroundMuted} />
-                </Pressable>
+                <View style={styles.sidebarHeaderActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      fileListMode === "tree" ? "切换为平铺文件列表" : "切换为目录树结构"
+                    }
+                    onPress={() => {
+                      setFileListMode((mode) => (mode === "tree" ? "flat" : "tree"));
+                    }}
+                  >
+                    <Icon
+                      name={fileListMode === "tree" ? "FolderTree" : "List"}
+                      size={14}
+                      color={theme.colors.accent}
+                    />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setSidebarOpen(false);
+                    }}
+                  >
+                    <Icon name="PanelLeft" size={14} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                </View>
               </View>
               {filesPaneOpen ? (
                 <ScrollView style={{ flex: 1 }}>
@@ -2506,64 +2693,213 @@ export function SectionDiffView({
                     ) : null}
                   </Pressable>
 
-                  {allFiles.map((file) => {
-                    const parts = file.path.split("/");
-                    const name = parts.at(-1) ?? file.path;
-                    const parent = parts.slice(0, -1).join("/");
-                    const annCount =
-                      commitMatched !== null
-                        ? (commitMatched.annCountByPath.get(file.path) ?? 0)
-                        : (annotationsByFile.get(file.path)?.length ?? 0);
-                    const hasDraft = fileHasDraft(file.path);
-                    const hasUpdate = fileHasUnreadUpdate(file.path);
-                    const hasAwaiting = fileHasAwaitingReply(file.path);
+                  {fileListMode === "tree"
+                    ? (() => {
+                        const summarizeDir = (
+                          nodes: readonly FileTreeNode<SectionFileDiff>[],
+                        ): { annCount: number; hasUpdate: boolean; hasAwaiting: boolean; hasDraft: boolean } => {
+                          let annCount = 0;
+                          let hasUpdate = false;
+                          let hasAwaiting = false;
+                          let hasDraft = false;
 
-                    return (
-                      <Pressable
-                        key={file.path}
-                        accessibilityRole="button"
-                        style={[
-                          styles.fileRow,
-                          selectedFile === file.path && styles.fileRowActive,
-                        ]}
-                        onPress={() => {
-                          if (selectedCommit === undefined) {
-                            onClearFileDiffUnread(section.id, file.path);
+                          for (const node of nodes) {
+                            if (node.kind === "dir") {
+                              const sub = summarizeDir(node.children);
+
+                              annCount += sub.annCount;
+                              hasUpdate ||= sub.hasUpdate;
+                              hasAwaiting ||= sub.hasAwaiting;
+                              hasDraft ||= sub.hasDraft;
+                            } else {
+                              annCount +=
+                                commitMatched !== null
+                                  ? (commitMatched.annCountByPath.get(node.file.path) ?? 0)
+                                  : (annotationsByFile.get(node.file.path)?.length ?? 0);
+                              hasUpdate ||= fileHasUnreadUpdate(node.file.path);
+                              hasAwaiting ||= fileHasAwaitingReply(node.file.path);
+                              hasDraft ||= fileHasDraft(node.file.path);
+                            }
                           }
 
-                          onSelectFile(file.path);
-                          scrollToTop(mainScrollId);
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text style={styles.fileName} numberOfLines={1}>
-                            {name}
-                          </Text>
-                          {parent.length > 0 ? (
-                            <Text style={styles.fileDir} numberOfLines={1}>
-                              {parent}
-                            </Text>
-                          ) : null}
-                        </View>
-                        {hasUpdate ? (
-                          <View style={styles.updatePill}>
-                            <Text style={styles.updatePillText}>更新</Text>
-                          </View>
-                        ) : null}
-                        {hasAwaiting ? (
-                          <View style={styles.awaitingPill}>
-                            <Text style={styles.awaitingPillText}>待回复</Text>
-                          </View>
-                        ) : null}
-                        {hasDraft ? <View style={styles.draftDot} /> : null}
-                        {annCount > 0 ? (
-                          <View style={styles.countChip}>
-                            <Text style={styles.countChipText}>{String(annCount)}</Text>
-                          </View>
-                        ) : null}
-                      </Pressable>
-                    );
-                  })}
+                          return { annCount, hasUpdate, hasAwaiting, hasDraft };
+                        };
+
+                        const renderTreeNodes = (
+                          nodes: readonly FileTreeNode<SectionFileDiff>[],
+                          depth: number,
+                        ): ReactElement[] =>
+                          nodes.flatMap((node) => {
+                            if (node.kind === "dir") {
+                              const isCollapsed = collapsedDirs.has(node.key);
+                              const dirSummary = isCollapsed ? summarizeDir(node.children) : null;
+
+                              return [
+                                <Pressable
+                                  key={`dir:${node.key}`}
+                                  accessibilityRole="button"
+                                  style={[
+                                    styles.treeDirRow,
+                                    { paddingLeft: depth * 12 + 8 },
+                                  ]}
+                                  onPress={() => {
+                                    toggleDirCollapsed(node.key);
+                                  }}
+                                >
+                                  <Icon
+                                    name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                                    size={12}
+                                    color={theme.colors.foregroundMuted}
+                                  />
+                                  <Icon
+                                    name={isCollapsed ? "Folder" : "FolderOpen"}
+                                    size={13}
+                                    color={theme.colors.foregroundMuted}
+                                  />
+                                  <Text style={styles.treeDirName} numberOfLines={1}>
+                                    {node.name}
+                                  </Text>
+                                  {dirSummary !== null ? (
+                                    <>
+                                      {dirSummary.hasUpdate ? (
+                                        <View style={styles.updatePill}>
+                                          <Text style={styles.updatePillText}>更新</Text>
+                                        </View>
+                                      ) : null}
+                                      {dirSummary.hasAwaiting ? (
+                                        <View style={styles.awaitingPill}>
+                                          <Text style={styles.awaitingPillText}>待回复</Text>
+                                        </View>
+                                      ) : null}
+                                      {dirSummary.hasDraft ? <View style={styles.draftDot} /> : null}
+                                      {dirSummary.annCount > 0 ? (
+                                        <View style={styles.countChip}>
+                                          <Text style={styles.countChipText}>
+                                            {String(dirSummary.annCount)}
+                                          </Text>
+                                        </View>
+                                      ) : null}
+                                    </>
+                                  ) : null}
+                                </Pressable>,
+                                ...(isCollapsed ? [] : renderTreeNodes(node.children, depth + 1)),
+                              ];
+                            }
+
+                            const file = node.file;
+                            const status = inferFileStatus(file);
+                            const annCount =
+                              commitMatched !== null
+                                ? (commitMatched.annCountByPath.get(file.path) ?? 0)
+                                : (annotationsByFile.get(file.path)?.length ?? 0);
+                            const hasDraft = fileHasDraft(file.path);
+                            const hasUpdate = fileHasUnreadUpdate(file.path);
+                            const hasAwaiting = fileHasAwaitingReply(file.path);
+
+                            return [
+                              <Pressable
+                                key={`file:${file.path}`}
+                                accessibilityRole="button"
+                                style={[
+                                  styles.treeFileRow,
+                                  { paddingLeft: depth * 12 + 10 },
+                                  selectedFile === file.path && styles.fileRowActive,
+                                ]}
+                                onPress={() => {
+                                  if (selectedCommit === undefined) {
+                                    onClearFileDiffUnread(section.id, file.path);
+                                  }
+
+                                  onSelectFile(file.path);
+                                  scrollToTop(mainScrollId);
+                                }}
+                              >
+                                <FileStatusBadge status={status} palette={gh} />
+                                <Text style={[styles.fileName, { flex: 1 }]} numberOfLines={1}>
+                                  {node.name}
+                                </Text>
+                                {hasUpdate ? (
+                                  <View style={styles.updatePill}>
+                                    <Text style={styles.updatePillText}>更新</Text>
+                                  </View>
+                                ) : null}
+                                {hasAwaiting ? (
+                                  <View style={styles.awaitingPill}>
+                                    <Text style={styles.awaitingPillText}>待回复</Text>
+                                  </View>
+                                ) : null}
+                                {hasDraft ? <View style={styles.draftDot} /> : null}
+                                {annCount > 0 ? (
+                                  <View style={styles.countChip}>
+                                    <Text style={styles.countChipText}>{String(annCount)}</Text>
+                                  </View>
+                                ) : null}
+                              </Pressable>,
+                            ];
+                          });
+
+                        return renderTreeNodes(fileTree, 0);
+                      })()
+                    : allFiles.map((file) => {
+                        const parts = file.path.split("/");
+                        const name = parts.at(-1) ?? file.path;
+                        const parent = parts.slice(0, -1).join("/");
+                        const status = inferFileStatus(file);
+                        const annCount =
+                          commitMatched !== null
+                            ? (commitMatched.annCountByPath.get(file.path) ?? 0)
+                            : (annotationsByFile.get(file.path)?.length ?? 0);
+                        const hasDraft = fileHasDraft(file.path);
+                        const hasUpdate = fileHasUnreadUpdate(file.path);
+                        const hasAwaiting = fileHasAwaitingReply(file.path);
+
+                        return (
+                          <Pressable
+                            key={file.path}
+                            accessibilityRole="button"
+                            style={[
+                              styles.fileRow,
+                              selectedFile === file.path && styles.fileRowActive,
+                            ]}
+                            onPress={() => {
+                              if (selectedCommit === undefined) {
+                                onClearFileDiffUnread(section.id, file.path);
+                              }
+
+                              onSelectFile(file.path);
+                              scrollToTop(mainScrollId);
+                            }}
+                          >
+                            <FileStatusBadge status={status} palette={gh} />
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text style={styles.fileName} numberOfLines={1}>
+                                {name}
+                              </Text>
+                              {parent.length > 0 ? (
+                                <Text style={styles.fileDir} numberOfLines={1}>
+                                  {parent}
+                                </Text>
+                              ) : null}
+                            </View>
+                            {hasUpdate ? (
+                              <View style={styles.updatePill}>
+                                <Text style={styles.updatePillText}>更新</Text>
+                              </View>
+                            ) : null}
+                            {hasAwaiting ? (
+                              <View style={styles.awaitingPill}>
+                                <Text style={styles.awaitingPillText}>待回复</Text>
+                              </View>
+                            ) : null}
+                            {hasDraft ? <View style={styles.draftDot} /> : null}
+                            {annCount > 0 ? (
+                              <View style={styles.countChip}>
+                                <Text style={styles.countChipText}>{String(annCount)}</Text>
+                              </View>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })}
                 </ScrollView>
               ) : null}
             </View>
@@ -2799,6 +3135,7 @@ export function SectionDiffView({
               <Text style={styles.scaleFiles}>{String(scaleStats.files)} 文件</Text>
               <Text style={styles.scaleAdded}>+{String(scaleStats.added)}</Text>
               <Text style={styles.scaleRemoved}>-{String(scaleStats.removed)}</Text>
+              <DiffstatBar added={scaleStats.added} removed={scaleStats.removed} palette={gh} />
             </View>
           ) : null}
           {showSourceBadge ? (

@@ -73,6 +73,12 @@ export function defaultExplanationPlacementOf(view: {
   return view.defaultExplanationPlacement ?? "inline";
 }
 
+export function ignoreWhitespaceOf(view: {
+  ignoreWhitespace?: boolean | undefined;
+}): boolean {
+  return view.ignoreWhitespace ?? true;
+}
+
 export interface VerificationDelegationConfig {
   enabled: boolean;
   /** "same" (default) | "profile:<name>" | "provider:<provider[/model]>" | "custom" */
@@ -193,6 +199,8 @@ export const viewSettings = defineSettings({
     defaultDiffMode: reviewDiffModeSchema.optional(),
     // Default placement of AI explanation cards in the Code Review panel (default: "inline"; can still be toggled per session in the top bar).
     defaultExplanationPlacement: explanationPlacementSchema.optional(),
+    // Whether Code Review ignores all whitespace changes by default (same as GitHub ?w=1; default: true).
+    ignoreWhitespace: z.boolean().optional(),
     // Whether to instruct the main agent to delegate long build/lint/test verification tasks to a subagent (default: true).
     delegateVerificationTasks: z.boolean().optional(),
     // Which AI to use for delegated build/test subagents: "same" (default), "profile:<name>", "provider:<id>", or "custom".

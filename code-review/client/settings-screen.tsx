@@ -22,6 +22,7 @@ import {
   defaultExplanationPlacementOf,
   enterBehaviorOf,
   fontSizeRanges,
+  ignoreWhitespaceOf,
   layoutSettings,
   lineLengthRange,
   tabSizeRange,
@@ -353,11 +354,11 @@ export function SettingsScreen({ theme }: PluginSurfaceProps): ReactElement {
       <SettingsSection title="Whitespace changes">
         <SettingsCard>
           <SettingsSwitch
-            label="Hide whitespace"
-            hint="Hunk and line actions leave the changes it hides as they are, and file actions include them"
-            value={settings.values.hideWhitespace}
-            onValueChange={(hideWhitespace) => {
-              void settings.change({ hideWhitespace });
+            label="默认忽略空格改动（同 GitHub ?w=1）"
+            hint="默认开启：忽略缩进与空白字符差异，与 GitHub ?w=1 一致；也可在 Code Review 面板顶部临时切换"
+            value={ignoreWhitespaceOf(settings.values)}
+            onValueChange={(ignoreWhitespace) => {
+              void settings.change({ ignoreWhitespace });
             }}
           />
         </SettingsCard>

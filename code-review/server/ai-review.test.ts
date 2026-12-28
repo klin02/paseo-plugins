@@ -58,7 +58,40 @@ describe("parseRawUnifiedPatch", () => {
     expect(files[0]?.diff.removed).toBe(1);
     expect(files[0]?.diff.hunks[0]?.newStart).toBe(10);
     expect(files[1]?.path).toBe("src/b.ts");
+    expect(files[1]?.fileStatus).toBe("added");
     expect(files[1]?.diff.added).toBe(2);
+  });
+
+  it("ignores whitespace-only changes like GitHub ?w=1 and sorts paths in GitHub ASCII order", () => {
+    const patch = [
+      "diff --git a/src/z.scala b/src/z.scala",
+      "--- a/src/z.scala",
+      "+++ b/src/z.scala",
+      "@@ -1,3 +1,3 @@",
+      " object Z {",
+      "-  val a = 1",
+      "+    val a = 1",
+      " }",
+      "diff --git a/Makefile b/Makefile",
+      "--- a/Makefile",
+      "+++ b/Makefile",
+      "@@ -1,4 +1,4 @@",
+      " all:",
+      "-  echo hi",
+      "+    echo hi",
+      "-  echo old",
+      "+  echo new",
+      " done:",
+    ].join("\n");
+
+    const files = parseRawUnifiedPatch(patch, true);
+
+    expect(files.map((f) => f.path)).toEqual(["Makefile", "src/z.scala"]);
+    expect(files[0]?.diff.added).toBe(1);
+    expect(files[0]?.diff.removed).toBe(1);
+    expect(files[1]?.diff.kind).toBe("whitespace");
+    expect(files[1]?.diff.added).toBe(0);
+    expect(files[1]?.diff.removed).toBe(0);
   });
 });
 
@@ -185,6 +218,81 @@ describe("readAiReviewSectionDiff across multiple subdirectories", () => {
 
     expect(expandedHuge && !("error" in expandedHuge) && expandedHuge.collapsed).toBeUndefined();
     expect(expandedHuge && !("error" in expandedHuge) && expandedHuge.hunks.length).toBeGreaterThan(0);
+
+    // GitHub ?w=1 behavior on real git repo: whitespace-only files mark kind "whitespace" with
+    // +0 -0, mixed files hide indentation-only changes, fileStatus is preserved, and paths are
+    // sorted in GitHub ASCII order.
+    const subWs = join(parent, "sub-ws");
+
+    initRepo(subWs);
+    writeFileSync(join(subWs, "Makefile"), "all:\n  echo a\n  echo b\n");
+    writeFileSync(join(subWs, "indent-only.scala"), "object A {\n  val x = 1\n}\n");
+    writeFileSync(join(subWs, "removed.txt"), "bye\n");
+    execFileSync("git", ["add", "."], { cwd: subWs });
+    execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: subWs });
+    const baseBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: subWs,
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["checkout", "-q", "-b", "feat/ws"], { cwd: subWs });
+    writeFileSync(join(subWs, "Makefile"), "all:\n    echo a\n  echo c\n");
+    writeFileSync(join(subWs, "indent-only.scala"), "object A {\n      val x = 1\n}\n");
+    rmSync(join(subWs, "removed.txt"));
+    writeFileSync(join(subWs, "added.scala"), "object Added\n");
+    execFileSync("git", ["add", "-A"], { cwd: subWs });
+    execFileSync("git", ["commit", "-q", "-m", "ws + real change"], { cwd: subWs });
+
+    const wsSection = {
+      id: "ws-sec",
+      label: "WS",
+      directory: "sub-ws",
+      source: { kind: "range" as const, from: baseBranch, to: "HEAD" },
+    };
+
+    const diffWs = await readAiReviewSectionDiff({
+      workspaceDirectory: parent,
+      section: wsSection,
+      hideWhitespace: true,
+    });
+
+    expect(diffWs.files.map((f) => f.path)).toEqual([
+      "Makefile",
+      "added.scala",
+      "indent-only.scala",
+      "removed.txt",
+    ]);
+    const mk = diffWs.files[0];
+    const addedF = diffWs.files[1];
+    const indentF = diffWs.files[2];
+    const removedF = diffWs.files[3];
+
+    expect(mk && !("error" in mk) && { status: mk.fileStatus, added: mk.added, removed: mk.removed }).toEqual({
+      status: "modified",
+      added: 1,
+      removed: 1,
+    });
+    expect(addedF && !("error" in addedF) && addedF.fileStatus).toBe("added");
+    expect(indentF && !("error" in indentF) && { kind: indentF.kind, added: indentF.added, removed: indentF.removed }).toEqual({
+      kind: "whitespace",
+      added: 0,
+      removed: 0,
+    });
+    expect(removedF && !("error" in removedF) && removedF.fileStatus).toBe("deleted");
+
+    const commitsWithWs = await listAiReviewSectionCommits({
+      workspaceDirectory: parent,
+      section: wsSection,
+      hideWhitespace: true,
+    });
+    const commitsRaw = await listAiReviewSectionCommits({
+      workspaceDirectory: parent,
+      section: wsSection,
+      hideWhitespace: false,
+    });
+
+    expect(commitsWithWs.baseStats).toEqual({ files: 3, added: 2, removed: 2 });
+    expect(commitsRaw.baseStats).toEqual({ files: 4, added: 4, removed: 4 });
   });
 });
 

@@ -671,8 +671,10 @@ export function AiReviewPanel({
   const [diffModeOverride, setDiffModeOverride] = useState<DiffMode | null>(null);
   const [explanationPlacementOverride, setExplanationPlacementOverride] =
     useState<ExplanationPlacement | null>(null);
+  const [hideWhitespaceOverride, setHideWhitespaceOverride] = useState<boolean | null>(null);
   const diffMode = diffModeOverride ?? defaultDiffMode;
   const explanationPlacement = explanationPlacementOverride ?? defaultExplanationPlacement;
+  const effectiveHideWhitespace = hideWhitespaceOverride ?? hideWhitespace;
   const [globalSummaryOpen, setGlobalSummaryOpen] = useState(false);
   const [globalDockOpen, setGlobalDockOpen] = useState(false);
   const [updateBannerExpanded, setUpdateBannerExpanded] = useState<boolean | null>(null);
@@ -2209,6 +2211,30 @@ export function AiReviewPanel({
 
         {activeReview !== undefined ? (
           <View style={styles.topBarActions}>
+            <Pressable
+              accessibilityRole="button"
+              style={[
+                styles.toolBtn,
+                effectiveHideWhitespace && {
+                  borderColor: tintOf(processColor(theme.colors.accent), 0.5) ?? theme.colors.accent,
+                  backgroundColor:
+                    tintOf(processColor(theme.colors.accent), 0.1) ?? theme.colors.surface1,
+                },
+              ]}
+              onPress={() => {
+                setHideWhitespaceOverride(!effectiveHideWhitespace);
+              }}
+            >
+              <Text
+                style={[
+                  styles.toolBtnText,
+                  effectiveHideWhitespace && { color: theme.colors.accent, fontWeight: "600" },
+                ]}
+              >
+                {effectiveHideWhitespace ? "忽略空格 (?w=1)" : "显示空格"}
+              </Text>
+            </Pressable>
+
             <Pressable accessibilityRole="button" style={styles.toolBtn} onPress={cycleDiffMode}>
               <Text style={styles.toolBtnText}>{diffModeLabel}</Text>
             </Pressable>
@@ -2643,7 +2669,7 @@ export function AiReviewPanel({
                 onChangeGitOverride={(nextTarget) => {
                   handleChangeSectionGitOverride(activeSection.id, nextTarget);
                 }}
-                hideWhitespace={hideWhitespace}
+                hideWhitespace={effectiveHideWhitespace}
                 diffMode={diffMode}
                 explanationPlacement={explanationPlacement}
                 panelWidth={panelWidth}

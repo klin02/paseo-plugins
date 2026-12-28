@@ -53,25 +53,42 @@ function SegmentText({
 
 interface DiffLineProps extends LineContent {
   styles: Styles;
+  githubStyle?: boolean | undefined;
 }
 
 interface LineSegmentsProps extends TextContent {
   styles: Styles;
+  githubStyle?: boolean | undefined;
 }
 
 // The line's text in its syntax's colours, with its changed words, its trailing whitespace and what
 // the find bar found in it highlighted.
-function SegmentsOfLine({ line, changes, found, styles }: LineSegmentsProps): ReactNode[] {
+function SegmentsOfLine({
+  line,
+  changes,
+  found,
+  styles,
+  githubStyle = false,
+}: LineSegmentsProps): ReactNode[] {
   const colors = useContext(SyntaxColorsContext);
 
+  const changedStyle = githubStyle
+    ? line.kind === "added"
+      ? styles.githubAddedWords
+      : line.kind === "removed"
+        ? styles.githubRemovedWords
+        : styles.githubContextWords
+    : styles[`${line.kind}Words`];
+
   const markStyles = {
-    changed: styles[`${line.kind}Words`],
+    changed: changedStyle,
     "trailing whitespace": styles.trailingWhitespace,
   };
 
   const foundStyles = { match: styles.found, current: styles.currentFound };
+  const trailing = githubStyle ? line.text.length : trailingWhitespaceAt(line);
 
-  return segmentsOf(line.text, line.runs, colors, changes, trailingWhitespaceAt(line), found).map(
+  return segmentsOf(line.text, line.runs, colors, changes, trailing, found).map(
     (segment) =>
       isPlain(segment) ? (
         segment.text
@@ -90,7 +107,10 @@ function SegmentsOfLine({ line, changes, found, styles }: LineSegmentsProps): Re
 // change, as lines added or removed above it change them.
 const LineSegments = memo(
   SegmentsOfLine,
-  (before, after) => before.styles === after.styles && textAsBefore(before, after),
+  (before, after) =>
+    before.styles === after.styles &&
+    before.githubStyle === after.githubStyle &&
+    textAsBefore(before, after),
 );
 
 interface CommentButtonProps {
@@ -136,20 +156,64 @@ function Line({
   pointer,
   onComment,
   styles,
+  githubStyle = false,
 }: DiffLineProps): ReactElement {
   const numbers = numbersOf(line, side);
   const fonts = useContext(FontSizesContext);
-  const numberStyle = selected ? [styles.number, styles.selected] : styles.number;
+  const rowKindStyle = githubStyle
+    ? line.kind === "added"
+      ? styles.githubAdded
+      : line.kind === "removed"
+        ? styles.githubRemoved
+        : styles.githubContext
+    : styles[line.kind];
+  const baseNumberStyle = githubStyle
+    ? line.kind === "added"
+      ? styles.githubAddedNumber
+      : line.kind === "removed"
+        ? styles.githubRemovedNumber
+        : styles.githubContextNumber
+    : styles.number;
+  const signChar = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+  const signColorStyle =
+    line.kind === "added"
+      ? styles.githubAddedSign
+      : line.kind === "removed"
+        ? styles.githubRemovedSign
+        : styles.githubContextSign;
 
   const row = (
-    <View dataSet={paseoMonospace} style={[styles.line, styles[line.kind]]} {...pointer}>
-      {numbers.map(({ side: version, number }) => (
-        <Text key={version} selectable={false} style={numberStyle}>
+    <View dataSet={paseoMonospace} style={[styles.line, rowKindStyle]} {...pointer}>
+      {numbers.map(({ side: version, number }, idx) => (
+        <Text
+          key={version}
+          selectable={false}
+          style={[
+            baseNumberStyle,
+            githubStyle && idx === numbers.length - 1 && styles.githubNumberEnd,
+            selected && styles.selected,
+          ]}
+        >
           {number}
         </Text>
       ))}
-      <Text nativeID={id} selectable={selectable} style={styles.text}>
-        <LineSegments line={line} changes={changes} found={found} styles={styles} />
+      {githubStyle ? (
+        <Text selectable={false} style={[styles.githubSign, signColorStyle]}>
+          {signChar}
+        </Text>
+      ) : null}
+      <Text
+        nativeID={id}
+        selectable={selectable}
+        style={githubStyle ? styles.githubText : styles.text}
+      >
+        <LineSegments
+          line={line}
+          changes={changes}
+          found={found}
+          styles={styles}
+          githubStyle={githubStyle}
+        />
       </Text>
       <CommentButton onPress={onComment} styles={styles} />
     </View>
@@ -164,7 +228,10 @@ function Line({
       {row}
       <Text
         selectable={false}
-        style={[styles.noNewline, { paddingLeft: numbers.length * fonts.number + textPadding }]}
+        style={[
+          styles.noNewline,
+          { paddingLeft: numbers.length * fonts.number + (githubStyle ? 22 : textPadding) },
+        ]}
       >
         No newline at end of file
       </Text>
@@ -177,5 +244,8 @@ function Line({
 // again, which makes all it's rendered with anew, though most lines are as they were.
 export const DiffLine = memo(
   Line,
-  (before, after) => before.styles === after.styles && lineAsBefore(before, after),
+  (before, after) =>
+    before.styles === after.styles &&
+    before.githubStyle === after.githubStyle &&
+    lineAsBefore(before, after),
 );

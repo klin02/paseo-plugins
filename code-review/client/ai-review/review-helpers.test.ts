@@ -7,10 +7,14 @@ import {
   busySendBehaviorOf,
   defaultDiffModeOf,
   defaultExplanationPlacementOf,
+  ignoreWhitespaceOf,
   verificationDelegationOf,
 } from "../../shared/settings";
 import {
+  buildGitHubFileTree,
+  compareGitHubDiffPath,
   detectReviewUpdates,
+  diffstatBlocksOf,
   draftItemsOf,
   formatBranchRangeLabel,
   formatReviewFeedbackPrompt,
@@ -837,5 +841,72 @@ describe("queue coalescing and unanswered feedback reminders", () => {
       branch: "feat/vl",
     });
     expect(parseManualGitTargetInput("   ")).toBeNull();
+  });
+});
+
+describe("GitHub ?w=1 defaults, file tree, path ordering, and diffstat blocks", () => {
+  it("defaults ignoreWhitespace to true while respecting explicit false", () => {
+    expect(ignoreWhitespaceOf({})).toBe(true);
+    expect(ignoreWhitespaceOf({ ignoreWhitespace: false })).toBe(false);
+    expect(ignoreWhitespaceOf({ ignoreWhitespace: true })).toBe(true);
+  });
+
+  it("sorts main diff paths in strict GitHub ASCII order", () => {
+    const paths = ["src/b.ts", "Makefile", "src/A.ts", "README.md", "src/a.ts"];
+
+    expect(paths.toSorted(compareGitHubDiffPath)).toEqual([
+      "Makefile",
+      "README.md",
+      "src/A.ts",
+      "src/a.ts",
+      "src/b.ts",
+    ]);
+  });
+
+  it("builds a compacted GitHub-style directory tree with folders before files", () => {
+    const files = [
+      { path: "Makefile" },
+      { path: "src/main/scala/utility/VerificationLayers.scala" },
+      { path: "src/main/scala/utility/TLUtils/TLLogger.scala" },
+      { path: "src/main/scala/utility/ChiselDB.scala" },
+      { path: "README.md" },
+    ];
+    const tree = buildGitHubFileTree(files);
+
+    // Root directory comes before root files, and single-child dirs compact into one label.
+    expect(tree.map((n) => `${n.kind}:${n.name}`)).toEqual([
+      "dir:src/main/scala/utility",
+      "file:Makefile",
+      "file:README.md",
+    ]);
+
+    const utilityDir = tree[0];
+
+    expect(utilityDir?.kind).toBe("dir");
+
+    if (utilityDir?.kind === "dir") {
+      expect(utilityDir.fileCount).toBe(3);
+      expect(utilityDir.children.map((c) => `${c.kind}:${c.name}`)).toEqual([
+        "dir:TLUtils",
+        "file:ChiselDB.scala",
+        "file:VerificationLayers.scala",
+      ]);
+    }
+  });
+
+  it("computes GitHub 5-block diffstat bars accurately", () => {
+    expect(diffstatBlocksOf(0, 0)).toEqual([
+      "neutral",
+      "neutral",
+      "neutral",
+      "neutral",
+      "neutral",
+    ]);
+    expect(diffstatBlocksOf(2, 1)).toEqual(["added", "added", "removed", "neutral", "neutral"]);
+    expect(diffstatBlocksOf(10, 0)).toEqual(["added", "added", "added", "added", "added"]);
+    expect(diffstatBlocksOf(0, 8)).toEqual(["removed", "removed", "removed", "removed", "removed"]);
+    // Mixed large change always reserves at least 1 block for each non-zero side.
+    expect(diffstatBlocksOf(99, 1)).toEqual(["added", "added", "added", "added", "removed"]);
+    expect(diffstatBlocksOf(33, 29)).toEqual(["added", "added", "added", "removed", "removed"]);
   });
 });
