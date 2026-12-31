@@ -3,26 +3,32 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 
-import type {
-  FileStatus,
-  GitRepoTargetInput,
-  ReviewSection,
-  SectionCommit,
-  SectionDiffStats,
-  SectionFileDiff,
-  SectionGitTarget,
-  SectionPrLink,
-  WorkspaceGitRepo,
-  aiReviewGitReposRpc,
-  aiReviewSectionCommitsRpc,
-  aiReviewSectionDiffRpc,
-  aiReviewSectionLinksRpc,
+import {
+  reviewSearchPageSize,
+  type FileStatus,
+  type GitRepoTargetInput,
+  type ReviewSearchHit,
+  type ReviewSection,
+  type SectionCommit,
+  type SectionDiffStats,
+  type SectionFileDiff,
+  type SectionGitTarget,
+  type SectionPrLink,
+  type WorkspaceGitRepo,
+  type aiReviewFileLinesRpc,
+  type aiReviewGitReposRpc,
+  type aiReviewSearchRpc,
+  type aiReviewSectionCommitsRpc,
+  type aiReviewSectionDiffRpc,
+  type aiReviewSectionLinksRpc,
 } from "../shared/ai-review";
+import { largestContents } from "../shared/contents";
 import { collapsed, generatedPaths } from "./collapse";
+import { readContents } from "./contents";
 import { diffOf } from "./diff";
 import { ignoringWhitespace, type Changes } from "./file-changes";
 import { git } from "./git";
-import { highlightedTogether, type UnhighlightedDiff } from "./highlight";
+import { highlightFileLines, highlightedTogether, type UnhighlightedDiff } from "./highlight";
 import { isRename } from "./patch";
 import { remotesConfigured } from "./remotes";
 import { emptyTree } from "./repository";
@@ -420,18 +426,39 @@ export function parseRawUnifiedPatch(
   const blocks: string[][] = [];
   let current: string[] = [];
 
+  let remainingOld = 0;
+  let remainingNew = 0;
+  let hasHunk = false;
+
   for (const line of rawLines) {
-    if (
-      line.startsWith("diff --git ") ||
-      (line.startsWith("--- ") && current.some((prev) => prev.startsWith("@@ ")))
-    ) {
+    const header = standardHunkHeader.exec(line)?.groups;
+    const inHunk = remainingOld > 0 || remainingNew > 0;
+
+    if (!inHunk && (line.startsWith("diff --git ") || (hasHunk && line.startsWith("--- ")))) {
       if (current.length > 0) {
         blocks.push(current);
       }
 
-      current = [line];
-    } else {
-      current.push(line);
+      current = [];
+      hasHunk = false;
+    }
+
+    current.push(line);
+
+    if (header !== undefined) {
+      remainingOld = Number(header["oldCount"] ?? 1);
+      remainingNew = Number(header["newCount"] ?? 1);
+      hasHunk = true;
+    } else if (inHunk) {
+      const kind = line.charAt(0);
+
+      if (kind === "-" || kind === " ") {
+        remainingOld -= 1;
+      }
+
+      if (kind === "+" || kind === " ") {
+        remainingNew -= 1;
+      }
     }
   }
 
@@ -828,6 +855,418 @@ export async function readAiReviewSectionDiff({
   }
 }
 
+type FileLinesInput = RpcInput<typeof aiReviewFileLinesRpc>;
+type SearchInput = RpcInput<typeof aiReviewSearchRpc>;
+type FileSide = "old" | "new";
+const textDiffKinds = new Set(["text", "whitespace", "mode", "renamed", "unchanged"]);
+
+function checkedFileText(bytes: Buffer): string {
+  if (bytes.length > largestContents) {
+    throw new Error("The file is too large to display.");
+  }
+
+  if (bytes.subarray(0, 8000).includes(0)) {
+    throw new Error("This file is binary.");
+  }
+
+  return bytes.toString("utf8");
+}
+
+function completePatchText(diff: UnhighlightedDiff, status: FileStatus): string | undefined {
+  if (status !== "added" && status !== "deleted") {
+    return undefined;
+  }
+
+  const side = status === "added" ? "new" : "old";
+  let nextLine = 1;
+  const text: string[] = [];
+
+  for (const hunk of diff.hunks) {
+    const start = side === "new" ? hunk.newStart : hunk.oldStart;
+    const lines = hunk.lines.filter(({ kind }) => kind !== (side === "old" ? "added" : "removed"));
+
+    if (lines.length === 0) {
+      continue;
+    }
+
+    if (start !== nextLine) {
+      return undefined;
+    }
+
+    nextLine += lines.length;
+
+    for (const line of lines) {
+      text.push(line.text + (line.newline ? "\n" : ""));
+    }
+  }
+
+  return text.join("");
+}
+
+function effectiveSectionSource(
+  section: ReviewSection,
+  commitHash: string | undefined,
+): Exclude<ReviewSection["source"], { kind: "patch" }> {
+  const trimmedCommit = commitHash?.trim();
+
+  if (trimmedCommit !== undefined && trimmedCommit.length > 0) {
+    return { kind: "commit", commit: trimmedCommit };
+  }
+
+  return section.source.kind === "patch" ? { kind: "working" } : section.source;
+}
+
+async function resolveGitSectionScope(
+  workspaceDirectory: string,
+  section: ReviewSection,
+  gitOverride: SectionGitTarget | undefined,
+  commitHash: string | undefined,
+): Promise<{
+  resolvedDirectory: string;
+  repoDir: string;
+  baseArgs: string[];
+  entries: ListedPath[];
+}> {
+  const mergedGit = effectiveGitTarget(section, gitOverride);
+  const resolvedDirectory = resolveSectionDirectory(
+    workspaceDirectory,
+    mergedGit.worktree ?? section.directory,
+  );
+  const effectiveSource = effectiveSectionSource(section, commitHash);
+  const [{ baseArgs, entries }, topOut] = await Promise.all([
+    listGitFilesForSection(resolvedDirectory, effectiveSource),
+    git(resolvedDirectory, "rev-parse", ["--show-toplevel"]),
+  ]);
+  const repoDir = resolve(topOut.toString("utf8").split("\n")[0]?.trim() || resolvedDirectory);
+  const filterSet =
+    commitHash === undefined && section.files !== undefined && section.files.length > 0
+      ? new Set(section.files.map(normalizeRelPath))
+      : undefined;
+  const scoped =
+    filterSet === undefined ? entries : entries.filter((entry) => filterSet.has(entry.path));
+
+  return { resolvedDirectory, repoDir, baseArgs, entries: scoped };
+}
+
+async function localReviewedText(input: FileLinesInput) {
+  const { resolvedDirectory, repoDir, baseArgs, entries } = await resolveGitSectionScope(
+    input.workspaceDirectory,
+    input.section,
+    input.gitOverride,
+    input.commitHash,
+  );
+  const entry = entries.find((item) => item.path === input.path);
+
+  if (entry === undefined) {
+    throw new Error("This file is no longer in the selected diff.");
+  }
+
+  const diff = await readSingleGitDiff(resolvedDirectory, baseArgs, entry, input.hideWhitespace);
+
+  if (!textDiffKinds.has(diff.kind)) {
+    throw new Error("This file does not have a text view.");
+  }
+
+  const side: FileSide = entry.fileStatus === "deleted" ? "old" : "new";
+  const staged = baseArgs[0] === "--cached";
+  const ref =
+    side === "old"
+      ? staged
+        ? (baseArgs[1] ?? "")
+        : (baseArgs[0] ?? "")
+      : staged
+        ? ""
+        : baseArgs[1];
+  const repoPath = side === "old" ? (entry.renamedFrom ?? entry.path) : entry.path;
+
+  if (ref !== undefined) {
+    const object = (
+      await git(resolvedDirectory, "rev-parse", [
+        "--verify",
+        "--end-of-options",
+        `${ref}:${repoPath}`,
+      ])
+    )
+      .toString("utf8")
+      .trim();
+    const size = Number(
+      (await git(resolvedDirectory, "cat-file", ["-s", object])).toString("utf8"),
+    );
+
+    if (size > largestContents) {
+      throw new Error("The file is too large to display.");
+    }
+
+    const bytes = await git(resolvedDirectory, "cat-file", ["blob", object]);
+
+    return { side, text: checkedFileText(bytes), diff };
+  }
+
+  // `git ls-files --others` returns paths relative to cwd (`resolvedDirectory`), while
+  // `git diff --name-status` returns paths relative to `repoDir`.
+  const baseRoot = entry.untracked === true ? resolvedDirectory : repoDir;
+  const filePath = resolve(baseRoot, repoPath);
+
+  if (!(await lstat(filePath)).isFile()) {
+    throw new Error("This worktree path is not a regular file.");
+  }
+
+  const [physicalRoot, physicalFile] = await Promise.all([realpath(repoDir), realpath(filePath)]);
+  const relInside = relative(physicalRoot, physicalFile);
+
+  if (relInside.length === 0 || relInside.startsWith("..") || isAbsolute(relInside)) {
+    throw new Error("This file is outside the selected worktree.");
+  }
+
+  const contents = await readContents({ directory: physicalRoot, path: relInside });
+
+  if (contents.status !== "read") {
+    throw new Error(`The worktree file cannot be displayed (${contents.status}).`);
+  }
+
+  return { side, text: contents.text, diff };
+}
+
+function storedPatchReviewedText(input: FileLinesInput) {
+  const { source } = input.section;
+
+  if (source.kind !== "patch") {
+    throw new Error("Expected a patch review source.");
+  }
+
+  const filterSet =
+    input.section.files !== undefined && input.section.files.length > 0
+      ? new Set(input.section.files.map(normalizeRelPath))
+      : undefined;
+
+  if (filterSet !== undefined && !filterSet.has(input.path)) {
+    throw new Error("This file is outside the selected review section.");
+  }
+
+  const file = parseRawUnifiedPatch(source.patch, input.hideWhitespace).find(
+    ({ path }) => path === input.path,
+  );
+
+  if (file === undefined || !textDiffKinds.has(file.diff.kind)) {
+    throw new Error("This patch has no text file at this path.");
+  }
+
+  const text =
+    source.fileContents?.find(({ path }) => normalizeRelPath(path) === input.path)?.text ??
+    completePatchText(file.diff, file.fileStatus);
+
+  if (text === undefined) {
+    throw new Error(
+      "The supplied patch omits the rest of this file. Include fileContents with the patch to display it.",
+    );
+  }
+
+  return {
+    side: file.fileStatus === "deleted" ? ("old" as const) : ("new" as const),
+    text,
+    diff: file.diff,
+  };
+}
+
+export async function readAiReviewFileLines(
+  input: FileLinesInput,
+): Promise<RpcOutput<typeof aiReviewFileLinesRpc>> {
+  try {
+    const trimmedCommit = input.commitHash?.trim();
+    const isSingleCommit = trimmedCommit !== undefined && trimmedCommit.length > 0;
+    const isStoredPatch = input.section.source.kind === "patch" && !isSingleCommit;
+    const { side, text, diff } = isStoredPatch
+      ? storedPatchReviewedText(input)
+      : await localReviewedText(input);
+
+    if (input.version !== undefined && diff.version !== input.version) {
+      throw new Error("The file changed. Refresh the diff and try again.");
+    }
+
+    if (Buffer.byteLength(text) > largestContents) {
+      throw new Error("The file is too large to display.");
+    }
+
+    const endsInNewline = text.endsWith("\n");
+    const lines = text.length === 0 ? [] : text.split("\n");
+
+    if (endsInNewline) {
+      lines.pop();
+    }
+
+    for (const hunk of diff.hunks) {
+      let index = (side === "new" ? hunk.newStart : hunk.oldStart) - 1;
+
+      for (const line of hunk.lines) {
+        if (line.kind === (side === "new" ? "removed" : "added")) {
+          continue;
+        }
+
+        const actual = lines[index];
+        const ignoreSpaces = line.kind === "context" && input.hideWhitespace === true;
+        const sameText =
+          actual !== undefined &&
+          (ignoreSpaces
+            ? stripAllSpaces(actual) === stripAllSpaces(line.text)
+            : actual.replace(/\r$/u, "") === line.text.replace(/\r$/u, ""));
+
+        if (!sameText) {
+          throw new Error(
+            "The file contents do not match the displayed diff. Refresh the diff and try again.",
+          );
+        }
+
+        index += 1;
+      }
+    }
+
+    const offset = input.startLine - 1;
+    const highlighted = await highlightFileLines(lines, input.path, offset, input.limit);
+
+    return {
+      status: "read",
+      side,
+      totalLines: lines.length,
+      lines: highlighted.map((line, index) => ({
+        ...line,
+        number: input.startLine + index,
+        newline: endsInNewline || input.startLine + index < lines.length,
+      })),
+    };
+  } catch (error) {
+    return {
+      status: "unavailable",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function* diffsForSearch(
+  { workspaceDirectory, hideWhitespace }: SearchInput,
+  { section, gitOverride }: SearchInput["sections"][number],
+): AsyncGenerator<{ path: string; diff: UnhighlightedDiff | undefined }> {
+  const filterSet =
+    section.files !== undefined && section.files.length > 0
+      ? new Set(section.files.map(normalizeRelPath))
+      : undefined;
+  const includes = (path: string) => filterSet === undefined || filterSet.has(path);
+
+  if (section.source.kind === "patch") {
+    for (const { path, diff } of parseRawUnifiedPatch(section.source.patch, hideWhitespace)) {
+      if (includes(path)) {
+        yield { path, diff };
+      }
+    }
+
+    return;
+  }
+
+  const { resolvedDirectory, baseArgs, entries } = await resolveGitSectionScope(
+    workspaceDirectory,
+    section,
+    gitOverride,
+    undefined,
+  );
+  const sorted = entries.toSorted((a, b) => compareGitHubDiffPath(a.path, b.path));
+
+  for (let start = 0; start < sorted.length; start += 16) {
+    yield* await Promise.all(
+      sorted.slice(start, start + 16).map(async (entry) => ({
+        path: entry.path,
+        diff: await readSingleGitDiff(resolvedDirectory, baseArgs, entry, hideWhitespace).catch(
+          () => undefined,
+        ),
+      })),
+    );
+  }
+}
+
+export async function searchAiReview(
+  input: SearchInput,
+): Promise<RpcOutput<typeof aiReviewSearchRpc>> {
+  const needle = new RegExp(input.query.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "iu");
+  const hits: ReviewSearchHit[] = [];
+  const unavailableSections: string[] = [];
+  let lineCount = 0;
+  let fileCount = 0;
+  let skippedFiles = 0;
+
+  for (const scope of input.sections) {
+    const sectionId = scope.section.id;
+
+    try {
+      for await (const { path, diff } of diffsForSearch(input, scope)) {
+        if (diff === undefined || !textDiffKinds.has(diff.kind)) {
+          skippedFiles += 1;
+          continue;
+        }
+
+        const previousCount = lineCount;
+
+        for (const [hunkIndex, hunk] of diff.hunks.entries()) {
+          let oldLine = hunk.oldStart;
+          let newLine = hunk.newStart;
+
+          for (const { kind, text } of hunk.lines) {
+            const side = kind === "removed" ? "old" : "new";
+            const line = side === "old" ? oldLine : newLine;
+
+            if (kind !== "added") {
+              oldLine += 1;
+            }
+
+            if (kind !== "removed") {
+              newLine += 1;
+            }
+
+            if (kind === "context" || line < 1) {
+              continue;
+            }
+
+            const match = needle.exec(text);
+
+            if (match === null) {
+              continue;
+            }
+
+            lineCount += 1;
+
+            if (lineCount <= input.offset || hits.length >= reviewSearchPageSize) {
+              continue;
+            }
+
+            const column = match.index;
+            const end = column + match[0].length;
+            const from = Math.max(0, column - 64);
+            const to = Math.min(text.length, end + 96);
+
+            hits.push({
+              sectionId,
+              path,
+              side,
+              line,
+              hunkIndex,
+              column,
+              version: diff.version,
+              before: (from === 0 ? "" : "…") + text.slice(from, column),
+              match: match[0],
+              after: text.slice(end, to) + (to === text.length ? "" : "…"),
+            });
+          }
+        }
+
+        if (lineCount > previousCount) {
+          fileCount += 1;
+        }
+      }
+    } catch {
+      unavailableSections.push(sectionId);
+    }
+  }
+
+  return { hits, lineCount, fileCount, skippedFiles, unavailableSections };
+}
+
 const skippedRepoScanDirs = new Set([
   "node_modules",
   "build",
@@ -1043,6 +1482,7 @@ function parseLogCommitsZ(buf: Buffer): SectionCommit[] {
     const subject = parts[2]?.trim() ?? "";
     const author = parts[3]?.trim() ?? "";
     const authoredAt = Number.parseInt(parts[4]?.trim() ?? "0", 10);
+    const parents = (parts[5]?.trim() ?? "").split(" ").filter(Boolean);
 
     if (hash.length === 0) {
       continue;
@@ -1054,6 +1494,7 @@ function parseLogCommitsZ(buf: Buffer): SectionCommit[] {
       subject: subject || "(no subject)",
       author,
       authoredAt: Number.isFinite(authoredAt) ? authoredAt : 0,
+      parents,
     });
   }
 
@@ -1274,7 +1715,7 @@ export async function listAiReviewSectionCommits({
       }
     }
 
-    const logFormat = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at";
+    const logFormat = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at%x1f%P";
     const logArgs =
       resolvedBase !== undefined
         ? ["--reverse", "--no-merges", "--max-count=100", logFormat, `${resolvedBase}..${gitHeadRef}`]

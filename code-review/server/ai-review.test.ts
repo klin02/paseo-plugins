@@ -9,8 +9,10 @@ import {
   discoverWorkspaceGitRepos,
   listAiReviewSectionCommits,
   parseRawUnifiedPatch,
+  readAiReviewFileLines,
   readAiReviewSectionDiff,
   resolveAiReviewSectionLinks,
+  searchAiReview,
 } from "./ai-review-diff";
 import {
   clearAiReview,
@@ -672,5 +674,242 @@ describe("buildReviewSystemInstruction", () => {
     expect(instruction).toContain("Do NOT open or publish to the Code Review panel by default");
     expect(instruction).toContain("do NOT invoke Code Review tools or trigger Code Review verification flows");
     expect(instruction).not.toContain("Configured subagent AI for build/test tasks");
+  });
+});
+
+describe("absorbed search, full-file context, and patch hunk parsing fixes", () => {
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempRoots.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not split a unified patch on removed lines starting with '--- ' inside a hunk", () => {
+    const patch = [
+      "diff --git a/doc.md b/doc.md",
+      "--- a/doc.md",
+      "+++ b/doc.md",
+      "@@ -1,3 +1,2 @@",
+      " title",
+      "---- ",
+      " body",
+    ].join("\n");
+
+    const files = parseRawUnifiedPatch(patch);
+
+    expect(files).toHaveLength(1);
+    expect(files[0]?.path).toBe("doc.md");
+    expect(files[0]?.diff.removed).toBe(1);
+    expect(files[0]?.diff.hunks[0]?.lines).toHaveLength(3);
+  });
+
+  it("searches added and removed lines across local git and patch sections with paging and literal matching", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-search-"));
+
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+
+    initRepo(repo);
+    writeFileSync(join(repo, "app.ts"), "const keep = 'needle.regex';\nconst oldVal = 'foo(bar)';\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    writeFileSync(join(repo, "app.ts"), "const keep = 'needle.regex';\nconst newVal = 'FOO(BAR)';\n");
+    const manyLines = Array.from({ length: 55 }, (_, i) => `+export const item${String(i)} = 'batchToken';`).join("\n");
+    const patch = [
+      "diff --git a/gen.ts b/gen.ts",
+      "--- /dev/null",
+      "+++ b/gen.ts",
+      "@@ -0,0 +1,55 @@",
+      manyLines,
+    ].join("\n");
+
+    // Regex metacharacters match literally and context lines are skipped.
+    const literalRes = await searchAiReview({
+      workspaceDirectory: root,
+      sections: [
+        { section: { id: "git-sec", label: "Git", directory: "repo", source: { kind: "working" } } },
+        { section: { id: "missing-sec", label: "Missing", directory: "nope", source: { kind: "working" } } },
+      ],
+      query: "foo(bar)",
+      offset: 0,
+    });
+
+    expect(literalRes.lineCount).toBe(2);
+    expect(literalRes.fileCount).toBe(1);
+    expect(literalRes.unavailableSections).toEqual(["missing-sec"]);
+    expect(literalRes.hits.map((h) => `${h.side}:${String(h.line)}:${h.match}`)).toEqual([
+      "old:2:foo(bar)",
+      "new:2:FOO(BAR)",
+    ]);
+
+    const contextOnly = await searchAiReview({
+      workspaceDirectory: root,
+      sections: [
+        { section: { id: "git-sec", label: "Git", directory: "repo", source: { kind: "working" } } },
+      ],
+      query: "needle.regex",
+      offset: 0,
+    });
+
+    expect(contextOnly.lineCount).toBe(0);
+
+    const page1 = await searchAiReview({
+      workspaceDirectory: root,
+      sections: [{ section: { id: "p", label: "Patch", directory: ".", source: { kind: "patch", patch } } }],
+      query: "batchToken",
+      offset: 0,
+    });
+    const page2 = await searchAiReview({
+      workspaceDirectory: root,
+      sections: [{ section: { id: "p", label: "Patch", directory: ".", source: { kind: "patch", patch } } }],
+      query: "batchToken",
+      offset: 50,
+    });
+
+    expect(page1.lineCount).toBe(55);
+    expect(page1.hits).toHaveLength(50);
+    expect(page2.hits).toHaveLength(5);
+    expect(page2.hits[0]?.line).toBe(51);
+  });
+
+  it("reads full-file context for git working/commit/deleted files, subdir untracked files, and patch fileContents with safety checks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "paseo-file-lines-"));
+
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+    const sub = join(repo, "sub");
+
+    initRepo(repo);
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(repo, "a.ts"), "l1\nl2\nl3\nl4\nl5\n");
+    writeFileSync(join(repo, "gone.ts"), "old1\nold2\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    writeFileSync(join(repo, "a.ts"), "l1\nl2\nchanged\nl4\nl5\n");
+    rmSync(join(repo, "gone.ts"));
+    writeFileSync(join(sub, "untracked.txt"), "u1\nu2\n");
+
+    const section = { id: "r", label: "Repo", directory: "repo", source: { kind: "working" as const } };
+    const diffRes = await readAiReviewSectionDiff({ workspaceDirectory: root, section });
+    const fileA = diffRes.files.find((f) => f.path === "a.ts");
+    const versionA = fileA && !("error" in fileA) ? fileA.version : undefined;
+
+    const readA = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section,
+      path: "a.ts",
+      version: versionA,
+      startLine: 1,
+      limit: 5,
+    });
+
+    expect(readA.status).toBe("read");
+    if (readA.status === "read") {
+      expect(readA.side).toBe("new");
+      expect(readA.totalLines).toBe(5);
+      expect(readA.lines.map((l) => l.text)).toEqual(["l1", "l2", "changed", "l4", "l5"]);
+    }
+
+    const mismatch = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section,
+      path: "a.ts",
+      version: "stale-version",
+      startLine: 1,
+      limit: 2,
+    });
+
+    expect(mismatch.status).toBe("unavailable");
+
+    const deleted = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section,
+      path: "gone.ts",
+      startLine: 1,
+      limit: 5,
+    });
+
+    expect(deleted.status).toBe("read");
+    if (deleted.status === "read") {
+      expect(deleted.side).toBe("old");
+      expect(deleted.lines.map((l) => l.text)).toEqual(["old1", "old2"]);
+    }
+
+    const untrackedInSub = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section: { id: "sub", label: "Sub", directory: "repo/sub", source: { kind: "working" } },
+      path: "untracked.txt",
+      startLine: 1,
+      limit: 5,
+    });
+
+    expect(untrackedInSub.status).toBe("read");
+    if (untrackedInSub.status === "read") {
+      expect(untrackedInSub.lines.map((l) => l.text)).toEqual(["u1", "u2"]);
+    }
+
+    const modifiedPatch = [
+      "diff --git a/p.txt b/p.txt",
+      "--- a/p.txt",
+      "+++ b/p.txt",
+      "@@ -2,1 +2,1 @@",
+      "-b",
+      "+B",
+    ].join("\n");
+    const patchNoContents = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section: { id: "p", label: "Patch", directory: ".", source: { kind: "patch", patch: modifiedPatch } },
+      path: "p.txt",
+      startLine: 1,
+      limit: 3,
+    });
+
+    expect(patchNoContents.status).toBe("unavailable");
+
+    const patchWithContents = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section: {
+        id: "p",
+        label: "Patch",
+        directory: ".",
+        source: {
+          kind: "patch",
+          patch: modifiedPatch,
+          fileContents: [{ path: "p.txt", text: "a\nB\nc\n" }],
+        },
+      },
+      path: "p.txt",
+      startLine: 1,
+      limit: 3,
+    });
+
+    expect(patchWithContents.status).toBe("read");
+    if (patchWithContents.status === "read") {
+      expect(patchWithContents.lines.map((l) => l.text)).toEqual(["a", "B", "c"]);
+    }
+
+    const addedPatch = [
+      "diff --git a/new.txt b/new.txt",
+      "--- /dev/null",
+      "+++ b/new.txt",
+      "@@ -0,0 +1,2 @@",
+      "+x",
+      "+y",
+    ].join("\n");
+    const addedRead = await readAiReviewFileLines({
+      workspaceDirectory: root,
+      section: { id: "pa", label: "Added", directory: ".", source: { kind: "patch", patch: addedPatch } },
+      path: "new.txt",
+      startLine: 1,
+      limit: 5,
+    });
+
+    expect(addedRead.status).toBe("read");
+    if (addedRead.status === "read") {
+      expect(addedRead.lines.map((l) => l.text)).toEqual(["x", "y"]);
+    }
   });
 });

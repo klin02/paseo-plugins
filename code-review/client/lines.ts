@@ -110,6 +110,48 @@ function spanOf({ oldStart, newStart, lines }: Hunk): Span {
   return { start, end: { old: start.old + old, new: start.new + added } };
 }
 
+export interface ContextGap {
+  start: number;
+  end: number | undefined;
+  oldStart: number | undefined;
+  hasPreviousHunk: boolean;
+  hasNextHunk: boolean;
+}
+
+export function contextGaps(
+  hunks: readonly Hunk[],
+  total: number | undefined,
+  exactWhitespace: boolean,
+): (ContextGap | undefined)[] {
+  if (hunks.length === 0) {
+    return [];
+  }
+
+  const spans = hunks.map(spanOf);
+
+  return [...spans.map(({ start }) => start), undefined].map((next, index) => {
+    const previous = spans[index - 1]?.end ?? { old: 0, new: 0 };
+    const start = previous.new + 1;
+    const end = next?.new ?? total;
+
+    if (end === undefined || end >= start) {
+      const aligned =
+        exactWhitespace &&
+        (next === undefined || next.old - previous.old === next.new - previous.new);
+
+      return {
+        start,
+        end,
+        oldStart: aligned ? previous.old + 1 : undefined,
+        hasPreviousHunk: index > 0,
+        hasNextHunk: next !== undefined,
+      };
+    }
+
+    return undefined;
+  });
+}
+
 // The new version's lines after `from` and before the one at the index `to`, which both versions
 // have. Each is shown with a newline: git marks a file's last line without one only in a hunk.
 function unchanged(lines: Diff["contents"], from: Counts, to: number): NumberedLine[] {

@@ -9,7 +9,9 @@ import type {
   LineComment,
   ReviewAnnotation,
   ReviewSection,
+  SectionCommit,
   SectionFileDiff,
+  SectionGitTarget,
   ThreadReply,
 } from "../../shared/ai-review";
 import type { diffRpc } from "../../shared/diff";
@@ -164,6 +166,83 @@ export function sourceBadgeLabel(source: DiffSource): string {
     case "patch":
       return "Patch 片段";
   }
+}
+
+export function sectionSourceCacheKey(source: DiffSource): string {
+  switch (source.kind) {
+    case "working":
+    case "staged":
+    case "unstaged":
+      return source.kind;
+    case "commit":
+      return `commit:${source.commit}`;
+    case "range":
+      return `range:${source.from}..${source.to ?? ""}`;
+    case "patch": {
+      let hash = 2166136261;
+
+      for (let i = 0; i < source.patch.length; i += 1) {
+        hash = Math.imul(hash ^ source.patch.charCodeAt(i), 16777619);
+      }
+
+      const contentLen = source.fileContents?.reduce((acc, item) => acc + item.text.length, 0) ?? 0;
+
+      return `patch:${String(source.patch.length)}:${String(hash >>> 0)}:${String(contentLen)}`;
+    }
+  }
+}
+
+export interface CommitGraphRow {
+  commit: SectionCommit;
+  lane: number;
+  above: boolean[];
+  below: boolean[];
+  parents: number[];
+}
+
+// Build lanes newest-first from the actual parent edges. Commits outside the loaded window are
+// excluded so a partially loaded history never draws a connection to an unrelated commit.
+export function commitGraphRows(commits: readonly SectionCommit[]): CommitGraphRow[] {
+  const remaining = new Set(commits.map((commit) => commit.hash));
+  const lanes: (string | undefined)[] = [];
+  const freeLane = () => {
+    const free = lanes.findIndex((lane) => lane === undefined);
+
+    return free === -1 ? lanes.length : free;
+  };
+
+  return commits.toReversed().map((commit) => {
+    const above = lanes.map(Boolean);
+    let lane = lanes.indexOf(commit.hash);
+
+    if (lane === -1) {
+      lane = freeLane();
+    }
+
+    lanes[lane] = undefined;
+    remaining.delete(commit.hash);
+    const parents = (commit.parents ?? [])
+      .filter((parent) => remaining.has(parent))
+      .map((parent) => {
+        const existing = lanes.indexOf(parent);
+
+        if (existing !== -1) {
+          return existing;
+        }
+
+        const index = lanes[lane] === undefined ? lane : freeLane();
+
+        lanes[index] = parent;
+
+        return index;
+      });
+
+    while (lanes.length > 0 && lanes.at(-1) === undefined) {
+      lanes.pop();
+    }
+
+    return { commit, lane, above, below: lanes.map(Boolean), parents };
+  });
 }
 
 export function hunkSpansOf(hunks: readonly Hunk[]): HunkSpan[] {

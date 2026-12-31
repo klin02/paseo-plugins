@@ -3,8 +3,9 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Loading, Markdown, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactElement } from "react";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -21,6 +22,7 @@ import {
   type FileStatus,
   type LineComment,
   type ReviewAnnotation,
+  type ReviewSearchHit,
   type ReviewSection,
   type SectionFileDiff,
   type SectionGitTarget,
@@ -39,7 +41,7 @@ import {
 import type { FoundRange } from "../find";
 import { FontSizesContext } from "../fonts";
 import { createUniqueKeyId } from "../keyboard";
-import { lineKey, numberLines } from "../lines";
+import { contextGaps, lineKey, numberLines } from "../lines";
 import type { NumberedLine } from "../lines";
 import { Separator } from "../separator";
 import { rowKey, rowsOf, sides } from "../side-by-side";
@@ -61,6 +63,12 @@ import {
   ScrollContainerIdContext,
   ScrollContainerNodeContext,
 } from "./annotation-card";
+import {
+  FileContextButton,
+  FileContextGap,
+  FullFileView,
+  type FileLinesSource,
+} from "./file-context";
 import {
   buildGitHubFileTree,
   categoryMeta,
@@ -101,6 +109,19 @@ export interface ScrollRequest {
   key: string;
   path: string;
   nonce: number;
+  searchHit?: ReviewSearchHit | undefined;
+}
+
+const fullFileTextKinds = new Set(["text", "whitespace", "mode", "renamed", "unchanged"]);
+
+function searchAnchor(hit: ReviewSearchHit): string {
+  return `search:${JSON.stringify([hit.sectionId, hit.path, hit.side, hit.line])}`;
+}
+
+interface SearchLineSelection {
+  hit: ReviewSearchHit;
+  nonce: number;
+  onLayout: (row: View | null, nonce: number) => void;
 }
 
 export interface SectionDiffViewProps {
@@ -275,6 +296,7 @@ function HunkBlock({
   path,
   hunk,
   hunkIndex,
+  searchLine,
   sideBySide,
   showBeside,
   rightRailWidth,
@@ -313,6 +335,7 @@ function HunkBlock({
   path: string;
   hunk: Hunk;
   hunkIndex: number;
+  searchLine?: SearchLineSelection | undefined;
   sideBySide: boolean;
   showBeside: boolean;
   rightRailWidth: number;
@@ -360,6 +383,8 @@ function HunkBlock({
   const diffStyles = useStyles(theme);
   const gh = useMemo(() => githubDiffPaletteOf(theme), [theme]);
   const fonts = useContext(FontSizesContext);
+  const scrollContainerId = useContext(ScrollContainerIdContext);
+  const searchRow = useRef<View>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
   const lines = useMemo(() => numberLines(hunk), [hunk]);
@@ -375,6 +400,37 @@ function HunkBlock({
     () => hunkAnnotations.find((ann) => ann.id === activeAnnotationId),
     [hunkAnnotations, activeAnnotationId],
   );
+  const hit = searchLine?.hit;
+  const found: readonly FoundRange[] =
+    hit === undefined
+      ? noFound
+      : [{ start: hit.column, end: hit.column + hit.match.length, current: true }];
+
+  function isSearchLine(line: NumberedLine | undefined, side?: "old" | "new") {
+    return (
+      hit !== undefined &&
+      line !== undefined &&
+      (side === undefined || side === hit.side) &&
+      lineNumberOnSide(line, hit.side) === hit.line
+    );
+  }
+
+  function searchRowProps(current: boolean) {
+    if (!current || searchLine === undefined || scrollContainerId === null) {
+      return undefined;
+    }
+
+    return {
+      nativeID: `${scrollContainerId}__${searchAnchor(searchLine.hit)}`,
+      ref: searchRow,
+      onLayout:
+        Platform.OS === "web"
+          ? undefined
+          : () => {
+              searchLine.onLayout(searchRow.current, searchLine.nonce);
+            },
+    };
+  }
 
   const styles = useMemo(
     () =>
@@ -628,9 +684,14 @@ function HunkBlock({
           const composerNode =
             renderComposerIfAt("new", newLine?.newNumber) ??
             renderComposerIfAt("old", oldLine?.oldNumber);
+          const isMatchingRow = isSearchLine(oldLine, "old") || isSearchLine(newLine, "new");
 
           return [
-            <View key={rKey} style={diffStyles.line}>
+            <View
+              key={isMatchingRow ? `${rKey}:${String(searchLine?.nonce)}` : rKey}
+              style={diffStyles.line}
+              {...searchRowProps(isMatchingRow)}
+            >
               {sides.map((side) => {
                 const shown = row[side];
                 const num = shown === undefined ? undefined : lineNumberOnSide(shown.line, side);
@@ -656,7 +717,7 @@ function HunkBlock({
                         side={side}
                         selectable
                         changes={pairing.changes[shown.index] ?? noRanges}
-                        found={noFound}
+                        found={isSearchLine(shown.line, side) ? found : noFound}
                         pointer={{
                           onPointerEnter: () => {
                             setHoveredKey(cellHoverKey);
@@ -735,9 +796,14 @@ function HunkBlock({
 
           const composerNode =
             renderComposerIfAt("new", line.newNumber) ?? renderComposerIfAt("old", line.oldNumber);
+          const isMatchingRow = isSearchLine(line);
 
           return [
-            <View key={lKey} style={lineHighlightStyle(line)}>
+            <View
+              key={isMatchingRow ? `${lKey}:${String(searchLine?.nonce)}` : lKey}
+              style={lineHighlightStyle(line)}
+              {...searchRowProps(isMatchingRow)}
+            >
               <DiffLine
                 id={`air:${path}:${String(hunkIndex)}:i:${String(idx)}`}
                 line={line}
@@ -745,7 +811,7 @@ function HunkBlock({
                 side={undefined}
                 selectable
                 changes={pairing.changes[idx] ?? noRanges}
-                found={noFound}
+                found={isMatchingRow ? found : noFound}
                 pointer={{
                   onPointerEnter: () => {
                     setHoveredKey(cellHoverKey);
@@ -863,6 +929,8 @@ function guideToneColor(
 
 function FileCard({
   file,
+  readSource,
+  searchLine,
   annotations,
   lineComments,
   onlyMatchedAnnotations = false,
@@ -908,6 +976,8 @@ function FileCard({
   theme,
 }: {
   file: SectionFileDiff;
+  readSource: Omit<FileLinesSource, "path" | "version">;
+  searchLine?: SearchLineSelection | undefined;
   annotations: readonly ReviewAnnotation[];
   lineComments: readonly LineComment[];
   onlyMatchedAnnotations?: boolean | undefined;
@@ -965,6 +1035,7 @@ function FileCard({
   const [fileNode, setFileNode] = useState<unknown>(null);
   const [bottomNode, setBottomNode] = useState<unknown>(null);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [fullFile, setFullFile] = useState(false);
   const fileStatus = useMemo(() => inferFileStatus(file), [file]);
 
   useFileViewed(
@@ -972,17 +1043,57 @@ function FileCard({
     bottomNode,
     scrollContainerNode,
     scrollContainerId,
-    !collapsed && hasAnyUnread,
+    !collapsed && !fullFile && hasAnyUnread,
     onFileViewed,
     700,
   );
 
   const isError = "error" in file;
   const serverCollapsedKind = !isError ? file.collapsed : undefined;
+  const { source } = readSource.section;
+  const isStoredPatch = source.kind === "patch" && readSource.commitHash === undefined;
+  const hasSuppliedText =
+    isStoredPatch &&
+    source.fileContents?.some(
+      ({ path }) => path.replaceAll("\\", "/").replace(/^\.\//u, "") === file.path,
+    ) === true;
+  const canReadFullFile =
+    !isError &&
+    fullFileTextKinds.has(file.kind) &&
+    (!isStoredPatch || hasSuppliedText || fileStatus === "added" || fileStatus === "deleted");
+  const linesSource: FileLinesSource = {
+    ...readSource,
+    path: file.path,
+    version: isError ? undefined : file.version,
+  };
+  const linesKey = JSON.stringify([
+    readSource.workspaceDirectory,
+    readSource.section.id,
+    readSource.commitHash,
+    readSource.gitOverride,
+    readSource.hideWhitespace,
+    file.path,
+    isError ? undefined : file.version,
+  ]);
+  const gaps = useMemo(
+    () =>
+      !isError && file.collapsed === undefined && canReadFullFile
+        ? contextGaps(file.hunks, undefined, readSource.hideWhitespace !== true)
+        : [],
+    [isError, file, canReadFullFile, readSource.hideWhitespace],
+  );
+
+  useEffect(() => {
+    setFullFile(false);
+  }, [linesKey]);
 
   useEffect(() => {
     if (expandForTarget || forceExpanded) {
       setCollapsed(false);
+    }
+
+    if (expandForTarget) {
+      setFullFile(false);
     }
 
     if (expandForTarget && serverCollapsedKind !== undefined) {
@@ -1239,6 +1350,16 @@ function FileCard({
             <Text style={styles.annPillText}>{String(visibleAnnotations.length)} 解释</Text>
           </View>
         ) : null}
+        {canReadFullFile && !collapsed ? (
+          <FileContextButton
+            label={fullFile ? "返回 Diff" : "全文"}
+            icon={fullFile ? "ArrowLeft" : "FileText"}
+            onPress={() => {
+              setFullFile((current) => !current);
+            }}
+            theme={theme}
+          />
+        ) : null}
       </Pressable>
 
       {collapsed ? null : (
@@ -1287,6 +1408,15 @@ function FileCard({
 
           {isError ? (
             <Text style={styles.errorText}>读取 Diff 失败: {file.error}</Text>
+          ) : fullFile ? (
+            <FullFileView
+              key={linesKey}
+              source={linesSource}
+              onClose={() => {
+                setFullFile(false);
+              }}
+              theme={theme}
+            />
           ) : file.collapsed !== undefined ? (
             <View style={styles.collapsedNoticeRow}>
               <Text style={styles.collapsedNoticeText}>
@@ -1317,64 +1447,96 @@ function FileCard({
                       : "该文件当前无文本行改动"}
             </Text>
           ) : (
-            file.hunks.map((hunk, hunkIndex) => {
-              const bucket = layout.byHunk.get(hunkIndex);
+            <>
+              {file.hunks.map((hunk, hunkIndex) => {
+                const bucket = layout.byHunk.get(hunkIndex);
+                const gap = gaps[hunkIndex];
 
-              return (
-                <View
-                  key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}
-                  onLayout={({ nativeEvent: { layout: box } }) => {
-                    for (const ann of bucket?.annotations ?? []) {
-                      onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
-                    }
+                return (
+                  <Fragment
+                    key={`${file.path}:hunk:${String(hunk.oldStart)}:${String(hunk.newStart)}:${String(hunkIndex)}`}
+                  >
+                    {gap !== undefined ? (
+                      <FileContextGap
+                        key={`${linesKey}:gap:${String(hunkIndex)}`}
+                        gap={gap}
+                        source={linesSource}
+                        split={sideBySide}
+                        railWidth={effectiveShowBeside ? rightRailWidth : 0}
+                        theme={theme}
+                      />
+                    ) : null}
+                    <View
+                      onLayout={({ nativeEvent: { layout: box } }) => {
+                        for (const ann of bucket?.annotations ?? []) {
+                          onLayoutAnchor(`ann:${ann.id}`, file.path, box.y);
+                        }
 
-                    for (const cmt of bucket?.lineComments ?? []) {
-                      onLayoutAnchor(`cmt:${cmt.id}`, file.path, box.y);
-                    }
-                  }}
-                >
-                  <HunkBlock
-                    path={file.path}
-                    hunk={hunk}
-                    hunkIndex={hunkIndex}
-                    sideBySide={sideBySide}
-                    showBeside={effectiveShowBeside}
-                    rightRailWidth={rightRailWidth}
-                    hunkAnnotations={bucket?.annotations ?? []}
-                    hunkComments={bucket?.lineComments ?? []}
-                    byLine={layout.byLine}
-                    activeAnnotationId={activeAnnotationId}
-                    onSelectAnnotation={onSelectAnnotation}
-                    draftTextOf={draftTextOf}
-                    commentDraftTextOf={commentDraftTextOf}
-                    savingDraftIds={savingDraftIds}
-                    unreadAnnotationIds={unreadAnnotationIds}
-                    newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
-                    unreadCommentIds={unreadCommentIds}
-                    newAgentReplyCommentIds={newAgentReplyCommentIds}
-                    onClearAnnotationUnread={onClearAnnotationUnread}
-                    onClearCommentUnread={onClearCommentUnread}
-                    commenting={commenting}
-                    onStartComment={onStartComment}
-                    onCancelComment={onCancelComment}
-                    sending={sending}
-                    onToggleResolved={onToggleResolved}
-                    onChangeDraftText={onChangeDraftText}
-                    onSendImmediateReply={onSendImmediateReply}
-                    onDeleteReply={onDeleteReply}
-                    onAddLineComment={onAddLineComment}
-                    onEditLineComment={onEditLineComment}
-                    onDeleteLineComment={onDeleteLineComment}
-                    onSendLineCommentImmediate={onSendLineCommentImmediate}
-                    onToggleLineCommentResolved={onToggleLineCommentResolved}
-                    onChangeCommentDraftText={onChangeCommentDraftText}
-                    onSendLineCommentFollowUp={onSendLineCommentFollowUp}
-                    onDeleteLineCommentReply={onDeleteLineCommentReply}
-                    theme={theme}
-                  />
-                </View>
-              );
-            })
+                        for (const cmt of bucket?.lineComments ?? []) {
+                          onLayoutAnchor(`cmt:${cmt.id}`, file.path, box.y);
+                        }
+                      }}
+                    >
+                      <HunkBlock
+                        path={file.path}
+                        hunk={hunk}
+                        hunkIndex={hunkIndex}
+                        searchLine={
+                          searchLine?.hit.hunkIndex === hunkIndex &&
+                          searchLine.hit.version === file.version
+                            ? searchLine
+                            : undefined
+                        }
+                        sideBySide={sideBySide}
+                        showBeside={effectiveShowBeside}
+                        rightRailWidth={rightRailWidth}
+                        hunkAnnotations={bucket?.annotations ?? []}
+                        hunkComments={bucket?.lineComments ?? []}
+                        byLine={layout.byLine}
+                        activeAnnotationId={activeAnnotationId}
+                        onSelectAnnotation={onSelectAnnotation}
+                        draftTextOf={draftTextOf}
+                        commentDraftTextOf={commentDraftTextOf}
+                        savingDraftIds={savingDraftIds}
+                        unreadAnnotationIds={unreadAnnotationIds}
+                        newAgentReplyAnnotationIds={newAgentReplyAnnotationIds}
+                        unreadCommentIds={unreadCommentIds}
+                        newAgentReplyCommentIds={newAgentReplyCommentIds}
+                        onClearAnnotationUnread={onClearAnnotationUnread}
+                        onClearCommentUnread={onClearCommentUnread}
+                        commenting={commenting}
+                        onStartComment={onStartComment}
+                        onCancelComment={onCancelComment}
+                        sending={sending}
+                        onToggleResolved={onToggleResolved}
+                        onChangeDraftText={onChangeDraftText}
+                        onSendImmediateReply={onSendImmediateReply}
+                        onDeleteReply={onDeleteReply}
+                        onAddLineComment={onAddLineComment}
+                        onEditLineComment={onEditLineComment}
+                        onDeleteLineComment={onDeleteLineComment}
+                        onSendLineCommentImmediate={onSendLineCommentImmediate}
+                        onToggleLineCommentResolved={onToggleLineCommentResolved}
+                        onChangeCommentDraftText={onChangeCommentDraftText}
+                        onSendLineCommentFollowUp={onSendLineCommentFollowUp}
+                        onDeleteLineCommentReply={onDeleteLineCommentReply}
+                        theme={theme}
+                      />
+                    </View>
+                  </Fragment>
+                );
+              })}
+              {gaps[file.hunks.length] !== undefined ? (
+                <FileContextGap
+                  key={`${linesKey}:gap:${String(file.hunks.length)}`}
+                  gap={gaps[file.hunks.length]!}
+                  source={linesSource}
+                  split={sideBySide}
+                  railWidth={effectiveShowBeside ? rightRailWidth : 0}
+                  theme={theme}
+                />
+              ) : null}
+            </>
           )}
 
           {!onlyMatchedAnnotations &&
@@ -1525,9 +1687,35 @@ export function SectionDiffView({
   const [gitBindingDraft, setGitBindingDraft] = useState("");
   const [activeGuideKey, setActiveGuideKey] = useState<string | null>(null);
   const [commenting, setCommenting] = useState<CommentDraftAnchor | null>(null);
-  const [pendingScroll, setPendingScroll] = useState<{ key: string; path: string } | null>(null);
+  const [pendingScroll, setPendingScroll] = useState<ScrollRequest | null>(null);
+  const activeScrollRequestRef = useRef<ScrollRequest | null>(scrollRequest);
+  activeScrollRequestRef.current = scrollRequest;
 
   const mainScrollRef = useRef<NativeScrollView>(null);
+
+  const layoutSearchLine = useCallback((row: View | null, nonce: number) => {
+    if (Platform.OS === "web" || row === null) {
+      return;
+    }
+
+    const scroller = mainScrollRef.current as
+      | (NativeScrollView & { getInnerViewRef?: () => View | null })
+      | null;
+    const inner = scroller?.getInnerViewRef?.() ?? scroller?.getInnerViewNode();
+
+    if (scroller === null || inner == null) {
+      return;
+    }
+
+    row.measureLayout(inner, (_x, y) => {
+      if (activeScrollRequestRef.current?.nonce !== nonce) {
+        return;
+      }
+
+      scroller.scrollTo({ y: Math.max(0, y - 16), animated: false });
+      setPendingScroll((target) => (target?.nonce === nonce ? null : target));
+    });
+  }, []);
   const setMainScrollRef = useCallback((node: NativeScrollView | null) => {
     mainScrollRef.current = node;
     setScrollContainerNode(node);
@@ -1744,7 +1932,43 @@ export function SectionDiffView({
   }, [mainScrollId, diffQuery.data]);
 
   const tryScrollToAnchor = useCallback(
-    (target: { key: string; path: string }): boolean => {
+    (target: ScrollRequest): boolean => {
+      if (target.searchHit !== undefined) {
+        if (diffQuery.data === undefined || selectedCommitHash !== null) {
+          return false;
+        }
+
+        const file = diffQuery.data.files.find(({ path }) => path === target.path);
+
+        if (file !== undefined && !("error" in file)) {
+          if (file.collapsed !== undefined) {
+            return false;
+          }
+
+          if (file.version === target.searchHit.version) {
+            return scrollElementToTopInContainer(
+              `${mainScrollId}__${searchAnchor(target.searchHit)}`,
+              16,
+              mainScrollId,
+            );
+          }
+        }
+
+        if (diffQuery.isFetching) {
+          return false;
+        }
+
+        const fileY = fileOffsetsRef.current.get(target.path);
+
+        if (fileY !== undefined) {
+          mainScrollRef.current?.scrollTo({ y: Math.max(0, fileY - 16), animated: false });
+
+          return true;
+        }
+
+        return false;
+      }
+
       if (scrollElementToTopInContainer(`${mainScrollId}__${target.key}`, 16, mainScrollId)) {
         return true;
       }
@@ -1762,7 +1986,7 @@ export function SectionDiffView({
 
       return true;
     },
-    [mainScrollId],
+    [diffQuery.data, diffQuery.isFetching, selectedCommitHash, mainScrollId],
   );
 
   const handleLayoutFile = useCallback(
@@ -1834,7 +2058,7 @@ export function SectionDiffView({
 
     setSelectedCommitHash(null);
     setActiveGuideKey(scrollRequest.key);
-    setPendingScroll({ key: scrollRequest.key, path: scrollRequest.path });
+    setPendingScroll(scrollRequest);
   }, [scrollRequest]);
 
   const sectionAnnotations = useMemo(
@@ -1881,7 +2105,7 @@ export function SectionDiffView({
         onClearFileDiffUnread(section.id, item.path);
       }
 
-      const target = { key: item.key, path: item.path };
+      const target: ScrollRequest = { key: item.key, path: item.path, nonce: 0 };
       const switchingFile = selectedFile !== null && selectedFile !== item.path;
 
       if (switchingFile) {
@@ -3470,6 +3694,24 @@ export function SectionDiffView({
                 <FileCard
                   key={file.path}
                   file={file}
+                  readSource={{
+                    workspaceDirectory,
+                    section,
+                    hideWhitespace,
+                    gitOverride,
+                    commitHash: selectedCommitHash ?? undefined,
+                  }}
+                  searchLine={
+                    selectedCommitHash === null &&
+                    scrollRequest?.searchHit?.sectionId === section.id &&
+                    scrollRequest.path === file.path
+                      ? {
+                          hit: scrollRequest.searchHit,
+                          nonce: scrollRequest.nonce,
+                          onLayout: layoutSearchLine,
+                        }
+                      : undefined
+                  }
                   annotations={fileAnns}
                   lineComments={fileCmts}
                   onlyMatchedAnnotations={selectedCommit !== undefined}

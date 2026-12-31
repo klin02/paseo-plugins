@@ -9,8 +9,10 @@ import {
   ignoreWhitespaceOf,
   verificationDelegationOf,
 } from "../../shared/settings";
+import { contextGaps } from "../lines";
 import {
   buildGitHubFileTree,
+  commitGraphRows,
   compareGitHubDiffPath,
   detectReviewUpdates,
   diffstatBlocksOf,
@@ -27,6 +29,7 @@ import {
   parseReviewAssistantMessage,
   parseReviewFeedbackMessage,
   sectionGuideItemsOf,
+  sectionSourceCacheKey,
   shortSectionTabLabel,
   shouldSendOnKey,
   sourceBadgeLabel,
@@ -924,5 +927,80 @@ describe("GitHub ?w=1 defaults, file tree, path ordering, and diffstat blocks", 
     // Mixed large change always reserves at least 1 block for each non-zero side.
     expect(diffstatBlocksOf(99, 1)).toEqual(["added", "added", "added", "added", "removed"]);
     expect(diffstatBlocksOf(33, 29)).toEqual(["added", "added", "added", "removed", "removed"]);
+  });
+});
+
+describe("absorbed helpers: sectionSourceCacheKey, commitGraphRows, contextGaps", () => {
+  it("builds stable cache keys for patch sources including fileContents length", () => {
+    const k1 = sectionSourceCacheKey({ kind: "patch", patch: "diff --git a/x b/x" });
+    const k2 = sectionSourceCacheKey({
+      kind: "patch",
+      patch: "diff --git a/x b/x",
+      fileContents: [{ path: "x", text: "hello" }],
+    });
+
+    expect(k1).not.toBe(k2);
+    expect(sectionSourceCacheKey({ kind: "range", from: "main", to: "HEAD" })).toBe(
+      "range:main..HEAD",
+    );
+  });
+
+  it("computes commit graph lanes newest-first and ignores parents outside the loaded window", () => {
+    const rows = commitGraphRows([
+      { hash: "c1", short: "c1", subject: "base", author: "a", authoredAt: 1, parents: ["outside"] },
+      { hash: "c2", short: "c2", subject: "side", author: "a", authoredAt: 2, parents: ["c1"] },
+      { hash: "c3", short: "c3", subject: "main", author: "a", authoredAt: 3, parents: ["c1"] },
+      { hash: "c4", short: "c4", subject: "merge", author: "a", authoredAt: 4, parents: ["c3", "c2"] },
+    ]);
+
+    expect(rows.map((r) => r.commit.hash)).toEqual(["c4", "c3", "c2", "c1"]);
+    expect(rows[0]?.lane).toBe(0);
+    expect(rows[0]?.parents).toEqual([0, 1]);
+    expect(rows[3]?.parents).toEqual([]);
+  });
+
+  it("computes context gaps between hunks and tracks old-side offset when whitespace is exact", () => {
+    const hunks = [
+      {
+        oldStart: 5,
+        newStart: 5,
+        lines: [
+          { kind: "context" as const, text: "a", newline: true, runs: [] },
+          { kind: "added" as const, text: "b", newline: true, runs: [] },
+        ],
+      },
+      {
+        oldStart: 10,
+        newStart: 11,
+        lines: [{ kind: "context" as const, text: "z", newline: true, runs: [] }],
+      },
+    ];
+
+    const gaps = contextGaps(hunks, 15, true);
+
+    expect(gaps).toHaveLength(3);
+    expect(gaps[0]).toEqual({
+      start: 1,
+      end: 4,
+      oldStart: 1,
+      hasPreviousHunk: false,
+      hasNextHunk: true,
+    });
+    expect(gaps[1]).toEqual({
+      start: 7,
+      end: 10,
+      oldStart: 6,
+      hasPreviousHunk: true,
+      hasNextHunk: true,
+    });
+    expect(gaps[2]).toEqual({
+      start: 12,
+      end: 15,
+      oldStart: 11,
+      hasPreviousHunk: true,
+      hasNextHunk: false,
+    });
+
+    expect(contextGaps(hunks, 15, false)[1]?.oldStart).toBeUndefined();
   });
 });

@@ -24,6 +24,7 @@ import {
   aiReviewWatchRpc,
   type AiReviewDocument,
   type AiReviewReplyAction,
+  type ReviewSearchHit,
   type SectionGitTarget,
   type SectionPrLink,
   type ThreadReply,
@@ -66,6 +67,7 @@ import {
   type ExplanationPlacement,
   type ScrollRequest,
 } from "./section-diff-view";
+import { ReviewSearch } from "./review-search";
 
 export interface AiReviewPanelProps {
   workspaceId: string;
@@ -665,6 +667,7 @@ export function AiReviewPanel({
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [searchReviewId, setSearchReviewId] = useState<string | null>(null);
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest | null>(null);
   const scrollNonceRef = useRef(0);
@@ -2331,6 +2334,46 @@ export function AiReviewPanel({
           <View style={styles.topBarActions}>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="搜索改动行"
+              accessibilityState={{ expanded: searchReviewId === activeReview.id }}
+              style={[
+                styles.toolBtn,
+                searchReviewId === activeReview.id && {
+                  borderColor: tintOf(processColor(theme.colors.accent), 0.5) ?? theme.colors.accent,
+                  backgroundColor:
+                    tintOf(processColor(theme.colors.accent), 0.1) ?? theme.colors.surface1,
+                },
+              ]}
+              onPress={() => {
+                setSearchReviewId((current) =>
+                  current === activeReview.id ? null : activeReview.id,
+                );
+              }}
+            >
+              <Icon
+                name="Search"
+                size={13}
+                color={
+                  searchReviewId === activeReview.id
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={[
+                  styles.toolBtnText,
+                  searchReviewId === activeReview.id && {
+                    color: theme.colors.accent,
+                    fontWeight: "600",
+                  },
+                ]}
+              >
+                搜索
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
               style={[
                 styles.toolBtn,
                 effectiveHideWhitespace && {
@@ -2423,6 +2466,33 @@ export function AiReviewPanel({
           </View>
         ) : null}
       </View>
+
+      {activeReview !== undefined && searchReviewId === activeReview.id ? (
+        <ReviewSearch
+          review={activeReview}
+          workspaceDirectory={workspaceDirectory}
+          gitOverrides={sectionGitOverrides}
+          hideWhitespace={effectiveHideWhitespace}
+          refreshToken={refreshToken}
+          selectedHit={scrollRequest?.searchHit}
+          onOpenHit={(hit: ReviewSearchHit) => {
+            setActiveTab(hit.sectionId);
+            setSelectedFile(hit.path);
+            setActiveAnnotationId(null);
+            scrollNonceRef.current += 1;
+            setScrollRequest({
+              key: `file:${hit.path}`,
+              path: hit.path,
+              nonce: scrollNonceRef.current,
+              searchHit: hit,
+            });
+          }}
+          onClose={() => {
+            setSearchReviewId(null);
+          }}
+          theme={theme}
+        />
+      ) : null}
 
       {activeReview !== undefined && prLinks.length > 0 ? (
         <View style={styles.prBar}>

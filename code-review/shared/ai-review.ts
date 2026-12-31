@@ -15,7 +15,11 @@ export const diffSourceSchema = z.discriminatedUnion("kind", [
     from: z.string().min(1),
     to: z.string().min(1).optional(),
   }),
-  z.object({ kind: z.literal("patch"), patch: z.string() }),
+  z.object({
+    kind: z.literal("patch"),
+    patch: z.string(),
+    fileContents: z.array(z.object({ path: z.string().min(1), text: z.string() })).optional(),
+  }),
 ]);
 
 export type DiffSource = z.infer<typeof diffSourceSchema>;
@@ -140,6 +144,13 @@ export const aiReviewWatchRpc = defineSubscription({
   }),
 });
 
+export const reviewHunkLocationSchema = z.object({
+  side: z.enum(["old", "new"]),
+  line: positiveLine,
+});
+
+export type ReviewHunkLocation = z.infer<typeof reviewHunkLocationSchema>;
+
 export const aiReviewSectionDiffRpc = defineRpc({
   name: "ai-review.section-diff",
   input: z.object({
@@ -157,12 +168,77 @@ export const aiReviewSectionDiffRpc = defineRpc({
   }),
 });
 
+const reviewSearchHitSchema = reviewHunkLocationSchema.extend({
+  sectionId: z.string(),
+  path: z.string(),
+  version: z.string(),
+  hunkIndex: z.int().nonnegative(),
+  column: z.int().nonnegative(),
+  before: z.string(),
+  match: z.string(),
+  after: z.string(),
+});
+
+export type ReviewSearchHit = z.infer<typeof reviewSearchHitSchema>;
+export const reviewSearchPageSize = 50;
+export const reviewSearchMaxQueryLength = 256;
+
+export const aiReviewSearchRpc = defineRpc({
+  name: "ai-review.search",
+  input: z.object({
+    workspaceDirectory: z.string().min(1),
+    sections: z.array(
+      z.object({
+        section: reviewSectionSchema,
+        gitOverride: sectionGitTargetSchema.optional(),
+      }),
+    ),
+    query: z.string().trim().min(1).max(reviewSearchMaxQueryLength),
+    hideWhitespace,
+    offset: z.int().nonnegative().default(0),
+  }),
+  output: z.object({
+    hits: z.array(reviewSearchHitSchema),
+    lineCount: z.int().nonnegative(),
+    fileCount: z.int().nonnegative(),
+    skippedFiles: z.int().nonnegative(),
+    unavailableSections: z.array(z.string()),
+  }),
+});
+
+export const aiReviewFileLinesRpc = defineRpc({
+  name: "ai-review.file-lines",
+  input: aiReviewSectionDiffRpc.input.omit({ expandPaths: true }).extend({
+    path: z.string().min(1),
+    version: z.string().optional(),
+    startLine: positiveLine,
+    limit: z.int().min(1).max(200),
+  }),
+  output: z.discriminatedUnion("status", [
+    z.object({
+      status: z.literal("read"),
+      side: z.enum(["old", "new"]),
+      totalLines: z.int().nonnegative(),
+      lines: z.array(
+        diff.shape.hunks.element.shape.lines.element.omit({ kind: true }).extend({
+          number: positiveLine,
+        }),
+      ),
+    }),
+    z.object({
+      status: z.literal("unavailable"),
+      reason: z.string(),
+    }),
+  ]),
+});
+
 export const sectionCommitSchema = z.object({
   hash: z.string(),
   short: z.string(),
   subject: z.string(),
   author: z.string(),
   authoredAt: z.number().int(),
+  parents: z.array(z.string()).optional(),
 });
 
 export type SectionCommit = z.infer<typeof sectionCommitSchema>;

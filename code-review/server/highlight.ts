@@ -207,6 +207,26 @@ async function versionRuns(
   return runs;
 }
 
+export async function highlightFileLines(
+  lines: readonly string[],
+  path: string,
+  offset: number,
+  limit: number,
+): Promise<{ text: string; runs: Runs }[]> {
+  const read = new Set<string>();
+
+  try {
+    const runs = await versionRuns(lines, path, read);
+
+    return lines.slice(offset, offset + limit).map((text, index) => ({
+      text,
+      runs: runsAt(runs, offset + index),
+    }));
+  } finally {
+    keepWhatFits(read);
+  }
+}
+
 // The runs of each version's lines.
 interface VersionsRuns {
   old: PackedRuns;
