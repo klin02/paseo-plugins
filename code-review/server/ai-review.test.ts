@@ -21,7 +21,6 @@ import {
   updateAiReview,
 } from "./ai-review-store";
 import { buildReviewSystemInstruction } from "./ai-review-tools";
-import { verificationDelegationOf } from "../shared/settings";
 
 function initRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -666,23 +665,12 @@ describe("ai-review-store lifecycle", () => {
 });
 
 describe("buildReviewSystemInstruction", () => {
-  it("appends configurable build/test subagent guidance when enabled and omits it when disabled", () => {
-    const withSame = buildReviewSystemInstruction(verificationDelegationOf({}));
+  it("keeps Code Review opt-in and does not inject global build/test verification delegation", () => {
+    const instruction = buildReviewSystemInstruction();
 
-    expect(withSame).toContain("code_review_publish");
-    expect(withSame).toContain("same AI/model as this main conversation");
-
-    const withProfile = buildReviewSystemInstruction(
-      verificationDelegationOf({ verificationSubagent: "profile:dsh-worker" }),
-    );
-
-    expect(withProfile).toContain("Paseo profile `dsh-worker`");
-
-    const disabled = buildReviewSystemInstruction(
-      verificationDelegationOf({ delegateVerificationTasks: false }),
-    );
-
-    expect(disabled).toContain("code_review_publish");
-    expect(disabled).not.toContain("Configured subagent AI for build/test tasks");
+    expect(instruction).toContain("code_review_publish");
+    expect(instruction).toContain("Do NOT open or publish to the Code Review panel by default");
+    expect(instruction).toContain("do NOT invoke Code Review tools or trigger Code Review verification flows");
+    expect(instruction).not.toContain("Configured subagent AI for build/test tasks");
   });
 });

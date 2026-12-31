@@ -2,7 +2,6 @@ import {
   defineAgentTool,
   type AgentToolDefinition,
   type PluginServerContext,
-  type PluginSettings,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
@@ -11,12 +10,6 @@ import {
   diffSourceSchema,
   reviewSectionSchema,
 } from "../shared/ai-review";
-import {
-  buildVerificationDelegationPrompt,
-  verificationDelegationOf,
-  type VerificationDelegationConfig,
-  type viewSettings,
-} from "../shared/settings";
 import { clearAiReview, publishAiReview, updateAiReview } from "./ai-review-store";
 
 const annotationInputSchema = z.object({
@@ -209,26 +202,22 @@ const allTools: readonly AgentToolDefinition[] = [publishTool, updateTool, clear
 
 const baseReviewInstruction =
   "Local Code Review panel is available via `code_review_publish` and `code_review_update`. " +
-  "When the user asks you to explain, present, or review code modifications (especially across multiple subdirectories or git worktrees), " +
-  "call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
+  "Do NOT open or publish to the Code Review panel by default during ordinary main-chat turns; " +
+  "ONLY call `code_review_publish` when the user explicitly asks to open, publish, or inspect changes in the Code Review panel " +
+  '(e.g., "发到 Code Review", "用 Code Review 面板展示", "开启 code review"). ' +
+  "When explicitly requested, call `code_review_publish` with: (1) a concise, high-level bulleted `summary` structured by **问题/背景** (problem/goal), **做法** (key approach), and **效果/验证** (outcome/verification); " +
   "(2) one `section` per modified subdirectory, setting `directory`, optional `prUrl` if there is a PR URL for that repo, and `source` — prefer live git `source: { kind: 'range', from: '<baseBranch>', to: 'WORKTREE' }` when reviewing a checked-out local dev worktree (or `to: '<localBranch>'` for another local branch, or `working` for uncommitted edits; use `patch` only when no local git repo/worktree is accessible) so diffs and commits auto-sync whenever files or commits change; " +
   "and whenever working in a git worktree or local branch, ALWAYS populate `git: { worktree, branch, baseBranch }` with the actual local worktree path (relative to workspace root or absolute), the local development branch name (not literal 'HEAD'), and the PR base branch (e.g. 'origin/master') so the Code Review panel immediately displays `baseBranch..branch`, the PR diff scale (`files/+added/-removed`), and every commit on that branch with zero directory scanning; " +
   "and (3) concise line-anchored `annotations` explaining the why/how. " +
   "When the user sends feedback from the Code Review panel (including multiple merged items or reminders of earlier unanswered feedback), address all pending points together and call `code_review_update` once (using `aiReplies` for every relevant `annotationId`, `commentReplies` with `resolve: true` once solved for standalone line comments `commentId`, `globalReply`, and/or updated `summary`/annotations). " +
+  "When replying to ordinary main-chat messages (not sent from the Code Review panel), do NOT invoke Code Review tools or trigger Code Review verification flows unless the user explicitly asks. " +
   "Always start your main-chat reply for a Code Review publish/update turn with `[Code Review] ` followed by 1-2 brief lines stating the conclusion/result and reminding the user to inspect details in the Code Review panel, so Paseo folds the reply cleanly in the main chat without repeating full explanations.";
 
-export function buildReviewSystemInstruction(delegation: VerificationDelegationConfig): string {
-  const delegationLine = buildVerificationDelegationPrompt(delegation);
-
-  return delegationLine === null
-    ? baseReviewInstruction
-    : `${baseReviewInstruction}\n\n${delegationLine}`;
+export function buildReviewSystemInstruction(): string {
+  return baseReviewInstruction;
 }
 
-export function registerAiReviewAgentTools(
-  server: PluginServerContext,
-  settings?: PluginSettings<typeof viewSettings.schema>,
-): void {
+export function registerAiReviewAgentTools(server: PluginServerContext): void {
   server.addHook("agent.open.before", async ({ request }) => {
     if (request.background || request.purpose !== "interactive" || request.workspaceId === null) {
       return;
@@ -243,17 +232,7 @@ export function registerAiReviewAgentTools(
       return;
     }
 
-    let delegation = verificationDelegationOf({});
-
-    if (settings !== undefined) {
-      const readState = await settings.read().catch(() => null);
-
-      if (readState?.status === "ready") {
-        delegation = verificationDelegationOf(readState.values);
-      }
-    }
-
-    const instruction = buildReviewSystemInstruction(delegation);
+    const instruction = buildReviewSystemInstruction();
 
     return {
       ...request,

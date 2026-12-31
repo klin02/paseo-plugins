@@ -93,83 +93,10 @@ export function verificationDelegationOf(view: {
   verificationSubagentCustom?: string | undefined;
 }): VerificationDelegationConfig {
   return {
-    enabled: view.delegateVerificationTasks ?? true,
+    enabled: view.delegateVerificationTasks ?? false,
     target: view.verificationSubagent?.trim() || "same",
     custom: view.verificationSubagentCustom?.trim() ?? "",
   };
-}
-
-export function describeVerificationTarget(config: VerificationDelegationConfig): string {
-  if (config.target === "same" || config.target.length === 0) {
-    return "与当前对话相同的 AI";
-  }
-
-  if (config.target.startsWith("profile:")) {
-    const name = config.target.slice("profile:".length).trim();
-
-    return name.length > 0 ? `Profile「${name}」` : "与当前对话相同的 AI";
-  }
-
-  if (config.target.startsWith("provider:")) {
-    const spec = config.target.slice("provider:".length).trim();
-
-    return spec.length > 0 ? spec : "与当前对话相同的 AI";
-  }
-
-  if (config.target === "custom") {
-    return config.custom.length > 0 ? config.custom : "与当前对话相同的 AI";
-  }
-
-  return config.target;
-}
-
-export function buildVerificationDelegationPrompt(
-  config: VerificationDelegationConfig,
-): string | null {
-  if (!config.enabled) {
-    return null;
-  }
-
-  const baseRule =
-    "For long-running verification, build, compilation, lint, RTL/Verilog generation, or test tasks " +
-    "(anything expected to take more than ~1 minute), avoid blocking this main interactive conversation with a foreground shell command. " +
-    "Instead, offload the build/test task to a subagent (with `subscribe: true` when using Paseo `create_agent`, or a native subagent), " +
-    "keep this main conversation idle/responsive to Code Review feedback while the subagent runs, avoid concurrent writes to the same directory, " +
-    "and summarize the subagent's pass/fail outcome back into Code Review once it finishes.";
-
-  if (config.target.startsWith("profile:")) {
-    const profileName = config.target.slice("profile:".length).trim();
-
-    if (profileName.length > 0) {
-      return (
-        `${baseRule} Configured subagent AI for build/test tasks: Paseo profile \`${profileName}\` ` +
-        `(resolve \`${profileName}\` by exact name via \`list_profiles\`, then pass its \`provider\`/\`model\`, \`modeId\`, \`thinkingOptionId\`, \`systemPrompt\`, and \`options\` into \`create_agent\`).`
-      );
-    }
-  }
-
-  if (config.target.startsWith("provider:")) {
-    const providerSpec = config.target.slice("provider:".length).trim();
-
-    if (providerSpec.length > 0) {
-      return (
-        `${baseRule} Configured subagent AI for build/test tasks: \`${providerSpec}\` ` +
-        `(if it specifies only a provider ID without a model, inspect available models/modes via \`inspect_provider\` / \`list_models\` first, then launch via Paseo \`create_agent\`).`
-      );
-    }
-  }
-
-  if (config.target === "custom" && config.custom.length > 0) {
-    return (
-      `${baseRule} Configured subagent AI for build/test tasks: \`${config.custom}\` ` +
-      `(if it matches a Paseo profile name from \`list_profiles\`, copy that profile's settings into \`create_agent\`; otherwise treat it as a \`provider/model\` or provider ID and resolve via \`inspect_provider\`/\`list_models\`).`
-    );
-  }
-
-  return (
-    `${baseRule} Configured subagent AI for build/test tasks: use a subagent with the **same AI/model as this main conversation** ` +
-    `(e.g., native subagent with \`Model: "inherit"\`, or Paseo \`create_agent\` using the same provider/model as this session).`
-  );
 }
 
 export function buildVerificationFeedbackHint(
@@ -179,9 +106,43 @@ export function buildVerificationFeedbackHint(
     return null;
   }
 
-  const targetDesc = describeVerificationTarget(config);
+  if (config.target.startsWith("profile:")) {
+    const profileName = config.target.slice("profile:".length).trim();
 
-  return `如本次修改涉及耗时较长的编译、构建、lint 或测试验证，请默认派给子代理（配置：${targetDesc}）异步执行，主对话先完成答复并保持可响应，待子代理回报后再同步最终结果。`;
+    if (profileName.length > 0) {
+      return (
+        `如本次修改涉及耗时较长的编译、构建、lint 或测试验证，请默认派给子代理` +
+        `（配置：Profile「${profileName}」，先用 list_profiles 按精确名称解析该 profile，` +
+        `再将其 provider/model、modeId、thinkingOptionId、systemPrompt、options 传入 create_agent 并设 subscribe: true）` +
+        `异步执行，主对话先完成 Code Review 答复并保持可响应，待子代理回报后再同步最终结果到 Code Review。`
+      );
+    }
+  }
+
+  if (config.target.startsWith("provider:")) {
+    const providerSpec = config.target.slice("provider:".length).trim();
+
+    if (providerSpec.length > 0) {
+      return (
+        `如本次修改涉及耗时较长的编译、构建、lint 或测试验证，请默认派给子代理` +
+        `（配置：${providerSpec}；若未指定具体模型请先用 inspect_provider / list_models 查询后通过 create_agent 派发并设 subscribe: true）` +
+        `异步执行，主对话先完成 Code Review 答复并保持可响应，待子代理回报后再同步最终结果到 Code Review。`
+      );
+    }
+  }
+
+  if (config.target === "custom" && config.custom.length > 0) {
+    return (
+      `如本次修改涉及耗时较长的编译、构建、lint 或测试验证，请默认派给子代理` +
+      `（配置：${config.custom}；若匹配 list_profiles 中的 Profile 则复用其配置，否则按 provider/model 通过 create_agent 派发并设 subscribe: true）` +
+      `异步执行，主对话先完成 Code Review 答复并保持可响应，待子代理回报后再同步最终结果到 Code Review。`
+    );
+  }
+
+  return (
+    "如本次修改涉及耗时较长的编译、构建、lint 或测试验证，请默认派给子代理" +
+    "（配置：与当前对话相同的 AI）异步执行，主对话先完成 Code Review 答复并保持可响应，待子代理回报后再同步最终结果到 Code Review。"
+  );
 }
 
 // How diffs show whatever the screen, which the host keeps for every client's tabs and Better Diff's
@@ -201,7 +162,7 @@ export const viewSettings = defineSettings({
     defaultExplanationPlacement: explanationPlacementSchema.optional(),
     // Whether Code Review ignores all whitespace changes by default (same as GitHub ?w=1; default: true).
     ignoreWhitespace: z.boolean().optional(),
-    // Whether to instruct the main agent to delegate long build/lint/test verification tasks to a subagent (default: true).
+    // Whether Code Review panel replies append a hint to delegate long build/lint/test verification tasks to a subagent (default: false).
     delegateVerificationTasks: z.boolean().optional(),
     // Which AI to use for delegated build/test subagents: "same" (default), "profile:<name>", "provider:<id>", or "custom".
     verificationSubagent: z.string().optional(),

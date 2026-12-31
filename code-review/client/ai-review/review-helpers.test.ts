@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import type { AiReviewDocument, ReviewAnnotation } from "../../shared/ai-review";
 import {
-  buildVerificationDelegationPrompt,
   buildVerificationFeedbackHint,
   busySendBehaviorOf,
   defaultDiffModeOf,
@@ -564,7 +563,10 @@ describe("queue coalescing and unanswered feedback reminders", () => {
       {
         mergedQueuedTexts: [first],
         includeUnansweredReminder: true,
-        delegationHint: buildVerificationFeedbackHint(verificationDelegationOf({})) ?? undefined,
+        delegationHint:
+          buildVerificationFeedbackHint(
+            verificationDelegationOf({ delegateVerificationTasks: true }),
+          ) ?? undefined,
       },
     );
 
@@ -743,33 +745,47 @@ describe("queue coalescing and unanswered feedback reminders", () => {
     ).toBe("分支改动");
   });
 
-  it("builds verification subagent delegation prompts for same, profile, provider, custom, and disabled", () => {
+  it("builds panel-only verification subagent hints for disabled, same, profile, provider, and custom", () => {
     const def = verificationDelegationOf({});
 
-    expect(def).toEqual({ enabled: true, target: "same", custom: "" });
-    expect(buildVerificationDelegationPrompt(def)).toContain("same AI/model as this main conversation");
-    expect(buildVerificationFeedbackHint(def)).toContain("与当前对话相同的 AI");
+    expect(def).toEqual({ enabled: false, target: "same", custom: "" });
+    expect(buildVerificationFeedbackHint(def)).toBeNull();
 
-    const prof = verificationDelegationOf({ verificationSubagent: "profile:dsh-worker" });
+    const same = verificationDelegationOf({ delegateVerificationTasks: true });
 
-    expect(buildVerificationDelegationPrompt(prof)).toContain("Paseo profile `dsh-worker`");
+    expect(buildVerificationFeedbackHint(same)).toContain("与当前对话相同的 AI");
+
+    const prof = verificationDelegationOf({
+      delegateVerificationTasks: true,
+      verificationSubagent: "profile:dsh-worker",
+    });
+
     expect(buildVerificationFeedbackHint(prof)).toContain("Profile「dsh-worker」");
+    expect(buildVerificationFeedbackHint(prof)).toContain("list_profiles");
+    expect(buildVerificationFeedbackHint(prof)).toContain("create_agent");
 
-    const prov = verificationDelegationOf({ verificationSubagent: "provider:codex" });
+    const prov = verificationDelegationOf({
+      delegateVerificationTasks: true,
+      verificationSubagent: "provider:codex",
+    });
 
-    expect(buildVerificationDelegationPrompt(prov)).toContain("`codex`");
+    expect(buildVerificationFeedbackHint(prov)).toContain("配置：codex");
+    expect(buildVerificationFeedbackHint(prov)).toContain("inspect_provider");
 
     const custom = verificationDelegationOf({
+      delegateVerificationTasks: true,
       verificationSubagent: "custom",
       verificationSubagentCustom: "codex/gpt-6.3-astra",
     });
 
-    expect(buildVerificationDelegationPrompt(custom)).toContain("`codex/gpt-6.3-astra`");
     expect(buildVerificationFeedbackHint(custom)).toContain("codex/gpt-6.3-astra");
+    expect(buildVerificationFeedbackHint(custom)).toContain("create_agent");
 
-    const off = verificationDelegationOf({ delegateVerificationTasks: false });
+    const off = verificationDelegationOf({
+      delegateVerificationTasks: false,
+      verificationSubagent: "profile:dsh-worker",
+    });
 
-    expect(buildVerificationDelegationPrompt(off)).toBeNull();
     expect(buildVerificationFeedbackHint(off)).toBeNull();
 
     expect(busySendBehaviorOf({})).toBe("steer");

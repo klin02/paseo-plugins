@@ -244,8 +244,8 @@ function VerificationDelegationSection({
     <SettingsSection title="Build & test subagent">
       <SettingsCard>
         <SettingsSwitch
-          label="耗时构建 / 测试默认交给子代理"
-          hint="提示主对话将超过约 1 分钟的编译、构建、lint、RTL 生成与测试派给子代理后台执行，避免阻塞 Code Review 交互"
+          label="Code Review 面板回复时将耗时构建 / 测试交给子代理"
+          hint="默认关闭。开启后仅在通过 Code Review 面板发送回复时实时生效，提示主对话将耗时编译、lint 或测试派给指定子代理（不影响主会话普通对话）"
           value={delegation.enabled}
           onValueChange={(delegateVerificationTasks) => {
             void settings.change({ delegateVerificationTasks });
